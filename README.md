@@ -5,7 +5,7 @@ Personal [Antigravity CLI (`agy`)](https://antigravity.google) workflow plugin p
 ## What's Included
 
 - **`skills/review-fix-plan`** (`/dev-kit:review-fix-plan`) — Manual-only slash command that runs an iterative plan review-and-fix loop until the implementation plan is clean and self-contained.
-- **`skills/swarm-sdd`** (`/dev-kit:swarm-sdd`) — Manual-only slash command that executes a verified implementation plan using an Antigravity Swarm (Subagent-Driven Development), pinning **Gemini 4 Neon** for implementers/fixers and **Gemini 4 Carbon** for reviewers.
+- **`skills/swarm-sdd`** (`/dev-kit:swarm-sdd`) — Manual-only slash command that executes a verified implementation plan using an Antigravity Swarm (Subagent-Driven Development), pinning **Gemini 4 Neon** for implementers/fixers and **Gemini 4 Carbon** for reviewers, alongside a dedicated stall `monitor` worker (built-in `swarm_monitor`).
 - **`rules/AGENTS.md`** — Always-on plugin rule enforcing standalone design specs and implementation plans (zero chat-history or external local-path dependencies, explicit cross-task contracts, and project-native verification gates).
 
 ## Prerequisites
@@ -59,7 +59,7 @@ You can also run `/dev-kit:review-fix-plan` without arguments to target the curr
 /dev-kit:swarm-sdd docs/superpowers/plans/2026-01-01-feature-plan.md
 ```
 
-`/dev-kit:swarm-sdd` coordinates native Antigravity Swarm workers to implement and verify each task in sequence/parallel according to the plan, pinning **Gemini 4 Neon** for implementers/fixers and **Gemini 4 Carbon** for reviewers.
+`/dev-kit:swarm-sdd` coordinates native Antigravity Swarm workers to implement and verify each task in sequence/parallel according to the plan, pinning **Gemini 4 Neon** for implementers/fixers and **Gemini 4 Carbon** for reviewers, alongside a dedicated stall `monitor` worker (built-in `swarm_monitor`).
 
 ## Adding MCP Servers (Future Extension)
 
