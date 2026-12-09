@@ -6,7 +6,7 @@ Personal [Antigravity CLI (`agy`)](https://antigravity.google) workflow plugin p
 
 - **`skills/review-fix-plan`** (`/dev-kit:review-fix-plan`) — Manual-only slash command that runs an iterative plan review-and-fix loop until the implementation plan is clean and self-contained.
 - **`skills/swarm-sdd`** (`/dev-kit:swarm-sdd`) — Manual-only slash command that executes a verified implementation plan using an Antigravity Swarm (Subagent-Driven Development), pinning **Gemini 4 Neon** for implementers/fixers and **Gemini 4 Carbon** for reviewers, alongside a dedicated stall `monitor` worker (built-in `swarm_monitor`).
-- **`rules/AGENTS.md`** — Always-on plugin rule enforcing standalone design specs and implementation plans (zero chat-history or external local-path dependencies, explicit cross-task contracts, and project-native verification gates).
+- **`rules/AGENTS.md`** — Always-on plugin rules enforcing standalone design specs/implementation plans (zero chat-history or external local-path dependencies, explicit cross-task contracts, and project-native verification gates) and live verification of external package versions, compatibility, and APIs before making claims or architectural trade-offs.
 
 ## Prerequisites
 
