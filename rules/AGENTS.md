@@ -13,3 +13,11 @@ Before claiming that an external library, framework, plugin, CLI, or package ver
 1. **Check local truth first:** Inspect the project's actual lockfiles/manifests (`package.json`, `*.csproj`, config files) to see the exact major/minor versions already installed.
 2. **Verify latest upstream status before rejecting or recommending:** Use `search_web` (or official release notes / registry metadata) to confirm the current latest major version, peer-dependency compatibility, and current API syntax (e.g., removed functions or new entrypoints). Never rely solely on memory of older major versions.
 3. **State uncertainty explicitly if offline/unverifiable:** If live lookup is unavailable, explicitly flag the compatibility claim as unverified rather than presenting it as fact or ruling out an option on that basis.
+
+# Prefer O(1) CSS Selectors
+
+When writing, refactoring, or reviewing CSS/SCSS selectors across any project:
+
+1. **Prioritize O(1) flat class selectors first:** Target elements directly via single flat classes (e.g., BEM `.block__element`, `.block--modifier`) and same-element pseudo-classes/attributes (`:hover`, `:focus-visible`, `:disabled`, `[hidden]`, `[aria-expanded="true"]`) so browsers resolve matches via direct hash lookup with minimal style invalidation.
+2. **Avoid `:is()`, `:where()`, and DOM-walking combinators:** Do not use `:is(...)` or `:where(...)` (write explicit comma-separated selectors such as `&:hover, &:focus-visible` instead), and avoid deep descendant chains (`.a .b .c`), general sibling scans (`~`), universal selectors (`*`), or `:not()` containing combinators. Represent container or state variations with explicit modifier classes or `data-*` attributes whenever you control the markup or script.
+3. **Treat `:has()` as a last resort:** Prefer an O(1) modifier class, `data-*` attribute, or minor markup adjustment before reaching for `:has(...)`. Only use `:has(...)` when no clean O(1) alternative exists (e.g., pure-CSS parent styling where markup/JS cannot be changed), and keep the inner selector as shallow and narrowly scoped as possible.
