@@ -2,9 +2,11 @@
 
 When creating or updating design specs (`docs/superpowers/specs/**`) or implementation plans (`docs/superpowers/plans/**`):
 
-1. **Zero chat-history or external local-path dependency:** Write every spec and plan so a fresh session with zero conversation history can execute end-to-end. Never depend on local paths outside the repository (e.g., personal Downloads or Desktop folders); extract and inline all concrete values, contracts, states, and decisions directly into the document.
-2. **Explicit cross-task contracts:** Lock exact file paths, exported signatures/types, interfaces, and test assertions in each task's `Interfaces` and steps so tasks never guess what neighboring tasks chose.
-3. **Project-native verification gates:** Every task must specify concrete, runnable verification commands matching the active repository's tooling (tests, typecheck, lint, build) and enforce any repo-local rules or guardrails (`.agents/rules/`, `.agents/skills/`, `AGENTS.md`, `GEMINI.md`, etc.).
+1. **Pre-flight repo recon before drafting:** Before writing the first line of a spec or plan, inspect the repository's live ground truth — active project rules/instructions (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.agents/rules/`, `.github/instructions/`), relevant domain skills (`.agents/skills/`), manifests/compiler/test configs (`package.json`, `tsconfig.json`, `pyproject.toml`, `*.csproj`, etc.), and every existing file the plan will modify or reference. For unfamiliar runtime, build, or test-runner constraints, verify behavior against the real tooling rather than assuming from memory.
+2. **Contract-first drafting:** Lock a consolidated cross-cutting contract map (shared schemas/types, exported signatures/APIs, CLI flags, config keys, file ownership, and cross-boundary invariants) before detailing individual tasks, then write each task's `Interfaces` and steps strictly against that contract so earlier and later tasks stay aligned on the first pass.
+3. **Zero chat-history or external local-path dependency:** Write every spec and plan so a fresh session with zero conversation history can execute end-to-end. Never depend on local paths outside the repository (e.g., personal Downloads or Desktop folders); extract and inline all concrete values, contracts, states, and decisions directly into the document.
+4. **Explicit cross-task contracts:** Lock exact file paths, exported signatures/types, interfaces, and test assertions in each task's `Interfaces` and steps so tasks never guess what neighboring tasks chose.
+5. **Project-native verification gates:** Every task must specify concrete, runnable verification commands matching the active repository's tooling (tests, typecheck, lint, build) and enforce any repo-local rules or guardrails (`.agents/rules/`, `.agents/skills/`, `AGENTS.md`, `GEMINI.md`, etc.).
 
 # Verify External Versions, Compatibility, and APIs
 
