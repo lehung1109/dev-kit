@@ -4,9 +4,10 @@ description: >-
   Manual slash command only (never auto-invoke). Run an iterative 4-lens review,
   independent triage Evidence Gate, and auto-fix loop on an implementation plan
   (or spec) via the swarm tool until zero post-triage Critical and Important
-  issues remain, with strictly pinned worker models: Gemini 4 Carbon for every
-  plan reviewer and triage adjudicator, and Gemini 4 Neon for every plan fixer
-  and stall monitor, keeping the document standalone with zero chat-history
+  issues remain, with strictly pinned worker models: Gemini 4 Neon (High) for
+  every plan reviewer, triage adjudicator, and plan fixer, and Gemini 4 Neon
+  (Low, or Gemini 4 Neon) for the stall monitor, keeping the document standalone
+  with zero chat-history
   dependency.
 disable-model-invocation: true
 ---
@@ -38,21 +39,21 @@ If `$ARGUMENTS` is provided, use any file path specified as the target document 
 - **Swarm startup:**
   1. Set a short descriptive swarm title with `swarm` `action: "title"` (e.g., `Plan review: <plan-basename>`).
   2. If `swarm_pane` is available, load and update it for coordinator UI visibility without pausing or weakening loop rules.
-  3. Call `swarm` `action: "models"` (with `all: true` if needed) once before the first `add` to verify the exact accepted model identifiers/display names for **Gemini 4 Carbon** and **Gemini 4 Neon** (including **Gemini 4 Neon (Low)** if listed).
-  4. If `swarm_monitor` is available, spawn a dedicated stall `monitor` worker (`name: "monitor"`, `workspace: "inherit"`, pinned to **Gemini 4 Neon** — preferring `Gemini 4 Neon (Low)` when listed by `swarm` `action: "models"` to keep monitoring lightweight, otherwise `Gemini 4 Neon`). Its brief MUST instruct it to load and strictly follow the built-in `swarm_monitor` skill (watch for stalled workers, unanswered `@mentions`, and unread coordinator posts on its daemon cron; never perform review, triage, or fix work; never spawn helpers, including the mandatory no-worker-spawned-helpers rule below).
+  3. Call `swarm` `action: "models"` (with `all: true` if needed) once before the first `add` to verify the exact accepted model identifiers/display names for **Gemini 4 Neon (High)** (falling back to **Gemini 4 Neon** if effort-tier variants are not listed separately) and **Gemini 4 Neon (Low)**.
+  4. If `swarm_monitor` is available, spawn a dedicated stall `monitor` worker (`name: "monitor"`, `workspace: "inherit"`, pinned to **Gemini 4 Neon (Low)** when listed by `swarm` `action: "models"` to keep monitoring lightweight, otherwise **Gemini 4 Neon**). Its brief MUST instruct it to load and strictly follow the built-in `swarm_monitor` skill (watch for stalled workers, unanswered `@mentions`, and unread coordinator posts on its daemon cron; never perform review, triage, or fix work; never spawn helpers, including the mandatory no-worker-spawned-helpers rule below).
 - **Strict absolute model pinning:**
 
 | Role | Roster Name Pattern | Required Model |
 |------|---------------------|----------------|
 | Swarm stall monitor | `monitor` | **Gemini 4 Neon (Low if available, else Gemini 4 Neon)** |
-| Parallel lens reviewers (every iteration) | `rev-i<N>-lens-a`, `rev-i<N>-lens-b`, `rev-i<N>-lens-c`, `rev-i<N>-lens-d` | **Gemini 4 Carbon** |
-| Triage & Evidence Gate adjudicator (when raw Critical + Important > 0) | `triage-i<N>` | **Gemini 4 Carbon** |
-| Iteration plan fixer | `fixer-i<N>` | **Gemini 4 Neon** |
+| Parallel lens reviewers (every iteration) | `rev-i<N>-lens-a`, `rev-i<N>-lens-b`, `rev-i<N>-lens-c`, `rev-i<N>-lens-d` | **Gemini 4 Neon (High)** |
+| Triage & Evidence Gate adjudicator (when raw Critical + Important > 0) | `triage-i<N>` | **Gemini 4 Neon (High)** |
+| Iteration plan fixer | `fixer-i<N>` | **Gemini 4 Neon (High)** |
 
 - **Non-negotiable rules:**
   - Always pass `model` explicitly on every `swarm` `action: "add"`; never omit `model` (omitting inherits the coordinator's model).
   - Always pass `workspace: "inherit"` on every `swarm` `action: "add"` so reviewers and `triage-i<N>` inspect the real repository on disk and fixers update the target plan file directly (never use `share` or `branch`, which isolate edits and are deleted on `kill`).
-  - Never downgrade reviewers or `triage-i<N>` to a cheaper model, and never swap reviewer/triage/fixer models.
+  - Never downgrade reviewers, `triage-i<N>`, or fixers to a cheaper or lower-reasoning model (e.g., never use `Gemini 4 Neon (Low)` for non-monitor workers).
   - **No worker-spawned helpers (mandatory in every brief):** Every `swarm` `action: "add"` brief MUST include: *"Do NOT call `swarm` (`add`) or `invoke_subagent` to spawn helpers, reviewers, triage workers, or fixers. All workers are dispatched solely by the coordinator."*
   - **Public-board hygiene & file-based handoff (mandatory in every brief):** Swarm briefs and replies are visible to every member on the board. Never paste full findings, fix diffs, or conversational recap onto the board:
     - Every lens reviewer MUST write all findings strictly to its assigned scratch report path, MUST NOT edit any file inside the repository, MUST ignore all prior messages on the swarm board (inspecting only the plan, linked spec, and repository on disk), and MUST post ONLY a 1-line completion notice on the board:
@@ -66,9 +67,9 @@ If `$ARGUMENTS` is provided, use any file path specified as the target document 
 
 Repeat up to **10 iterations** (unless overridden in `$ARGUMENTS`):
 
-### Step 1: Independent Fresh 4-Lens Review (Gemini 4 Carbon — Every Iteration)
+### Step 1: Independent Fresh 4-Lens Review (Gemini 4 Neon (High) — Every Iteration)
 
-Run every iteration `N = 1..max_iterations` with **zero reliance on prior chat history or prior board messages**. Spawn **4 brand-new fresh reviewer workers** simultaneously via `swarm` `action: "add"` (`workspace: "inherit"`, pinned to **Gemini 4 Carbon**), each focused on one orthogonal lens. Never reuse reviewer workers across iterations and **never** include prior iteration findings, unwritten context, or conversational recap in reviewer briefs:
+Run every iteration `N = 1..max_iterations` with **zero reliance on prior chat history or prior board messages**. Spawn **4 brand-new fresh reviewer workers** simultaneously via `swarm` `action: "add"` (`workspace: "inherit"`, pinned to **Gemini 4 Neon (High)**), each focused on one orthogonal lens. Never reuse reviewer workers across iterations and **never** include prior iteration findings, unwritten context, or conversational recap in reviewer briefs:
 
 1. **Lens A (`rev-i<N>-lens-a` → `<scratch>/iter-<N>-lens-a.md`) — Codebase & Tooling Truth (Fact-Checker):** Verify every referenced file path, line range, symbol, import/module rule, package version/API compatibility, compiler/manifest/test-runner config, CLI script, and runnable verification command against the actual repository on disk.
 2. **Lens B (`rev-i<N>-lens-b` → `<scratch>/iter-<N>-lens-b.md`) — Spec Coverage & Cross-Task Contracts (Architect):** Verify 100% linked-spec coverage (when a spec is linked), internal alignment between any top-level contract map and every task's `Interfaces` (`Consumes`/`Produces`) — still verifying internal contract alignment when no external spec is linked — exact schemas/types/signatures/CLI flags/test assertions, dependency ordering, and file-ownership disjointness.
@@ -118,7 +119,7 @@ Every finding must be classified as one of:
 - **Medium:** Non-blocking clarity, structure, or completeness improvement worth tightening when editing.
 - **Minor:** Small polish, wording, formatting, or minor tidy-up.
 
-### Step 1.5: Independent Triage & Evidence Gate (Gemini 4 Carbon)
+### Step 1.5: Independent Triage & Evidence Gate (Gemini 4 Neon (High))
 
 1. **Fast-path skip (with disk sanity-check fallback):**
    - Inspect the 4 lens 1-line completion notices from Step 1.
@@ -127,7 +128,7 @@ Every finding must be classified as one of:
    - If any notice is malformed, any lens scratch file is missing, or any scratch file contains a `Critical` or `Important` finding despite its 1-line notice, do **not** take the fast path — fall back to spawning `triage-i<N>` below.
 2. **Spawn independent triage worker (`triage-i<N>`):**
    - Whenever the fast path does not apply, do **not** read the 4 raw lens scratch files in the coordinator (use only their 1-line board notices to record the per-round raw `A/B/C/D` breakdown).
-   - Spawn a brand-new cold-start `triage-i<N>` worker via `swarm` `action: "add"` (`workspace: "inherit"`, pinned to **Gemini 4 Carbon**). Include in its brief **only**:
+   - Spawn a brand-new cold-start `triage-i<N>` worker via `swarm` `action: "add"` (`workspace: "inherit"`, pinned to **Gemini 4 Neon (High)**). Include in its brief **only**:
      1. Target plan path (and linked spec path, if any).
      2. Any explicit user focus constraints from `$ARGUMENTS`.
      3. The 4 lens scratch report paths (`<scratch>/iter-<N>-lens-a.md`, `<scratch>/iter-<N>-lens-b.md`, `<scratch>/iter-<N>-lens-c.md`, `<scratch>/iter-<N>-lens-d.md`) and output path `<scratch>/iter-<N>-merged-findings.md`.
@@ -159,11 +160,11 @@ Evaluate strictly on the **post-triage** `Critical` and `Important` counts from 
   - When `N >= 2`, first run the 2-iteration anti-oscillation check by comparing `<scratch>/iter-<N>-merged-findings.md` against `<scratch>/iter-<N-1>-merged-findings.md` *before* spawning `fixer-i<N>`; if oscillation is detected (see **Safety Stop & Anti-Oscillation**), halt and escalate immediately without spawning `fixer-i<N>`.
   - Otherwise proceed to **Step 3 (Fix All)**.
 
-### Step 3: Auto-Fix ALL Verified Findings (Gemini 4 Neon)
+### Step 3: Auto-Fix ALL Verified Findings (Gemini 4 Neon (High))
 
 Whenever a fix pass is triggered by at least one post-triage `Critical` or `Important` issue (and the anti-oscillation check passed):
 
-1. Spawn a brand-new fixer worker `fixer-i<N>` via `swarm` `action: "add"` (`workspace: "inherit"`, pinned to **Gemini 4 Neon**), consuming `<scratch>/iter-<N>-merged-findings.md` directly from `triage-i<N>`. Pass in its brief:
+1. Spawn a brand-new fixer worker `fixer-i<N>` via `swarm` `action: "add"` (`workspace: "inherit"`, pinned to **Gemini 4 Neon (High)**), consuming `<scratch>/iter-<N>-merged-findings.md` directly from `triage-i<N>`. Pass in its brief:
    - Target plan path (and linked spec path, if any).
    - Any explicit user focus constraints from `$ARGUMENTS`.
    - Input findings file path: `<scratch>/iter-<N>-merged-findings.md`.
