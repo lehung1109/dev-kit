@@ -56,6 +56,15 @@ When writing, refactoring, or reviewing modules across any project (especially `
 2. **No pass-through or daisy-chained re-exports in regular modules:** Do not add `export { X } from './other'`, `export type { T } from './other'`, `export * from './other'`, or `import { X } from './other'; export { X }` in component, page, controller, or helper files. Every export of a regular module should be defined and owned by that module so the dependency graph stays flat, tree-shakeable, and free of hidden chunk coupling or dead imports.
 3. **Treat public-entrypoint re-exports as a last resort:** Re-exports are permitted only in an explicit library/package public entrypoint (e.g., a published package's root `index.ts` declared in `package.json` `exports`/`main`, or a documented public facade required by external consumers) — and even there, skip the re-export whenever callers can import directly from the defining module. Do not introduce ad-hoc barrel files or pass-through exports inside internal application source trees.
 
+# Prefer Simple, Evidence-Based Code
+
+When designing, writing, refactoring, or reviewing code across any language:
+
+1. **Choose the simplest direct solution first:** Prefer straightforward control flow and built-in language, runtime, or framework capabilities over multi-layer abstractions, wrapper classes, helper indirection, or speculative extensibility (YAGNI). Introduce extra layers, abstractions, or configuration hooks only when real repeated usage or a concrete boundary requires them.
+2. **Eliminate unnecessary bloat without sacrificing clarity:** Avoid redundant defensive boilerplate for impossible states, ceremonial patterns, dead code, and drive-by refactors outside the task scope. Never trade readability for cryptic one-liners or clever shortcuts — simple means easy to trace, not merely fewer characters.
+3. **Ground every choice in verified facts (never fabricate):** Before relying on any codebase symbol, type, schema, config option, library API, or runtime behavior — especially when choosing a simpler approach — inspect the actual repository files, definitions, or official documentation. Never guess or invent APIs, parameters, data shapes, or side effects.
+4. **Verify simplifications with real evidence:** Before claiming a simpler implementation or refactor is safe and equivalent, inspect affected call sites and edge cases and confirm behavior with actual project checks (tests, typecheck, lint, build). If a check cannot be run or a behavior cannot be confirmed directly, state what remains unverified instead of asserting success.
+
 # Readable Code Formatting and Purposeful Comments
 
 When writing, refactoring, or reviewing code across any language (including `.tsx` / `.jsx` components):
