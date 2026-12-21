@@ -27,12 +27,12 @@ Use any file path in `$ARGUMENTS` as the target document and apply any focus ins
 ## Target Resolution
 
 1. Identify the target plan (and its linked spec, if any): use `$ARGUMENTS`, else the active session plan (e.g., `docs/superpowers/plans/`). If unclear, ask the user before starting the swarm.
-2. Note active repo rules/skills (`.agents/rules/`, `.agents/skills/`, `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.github/*instructions*.md` such as `.github/copilot-commit-instructions.md`, `.github/instructions/`, `.github/skills/`, plugin-layout `rules/` and `skills/`, and globally loaded plugin rules).
+2. Note active repo rules/skills (`.agents/rules/`, `.agents/skills/`, `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.github/*instructions*.md` such as `.github/copilot-commit-instructions.md`, `.github/instructions/`, `.github/skills/`, plugin-layout `rules/` and `skills/`, and globally loaded plugin rules) by file path.
 3. Resolve the **absolute paths** to this skill's three reference files alongside this `SKILL.md` so workers running in any target repo can read them directly without pasting their contents onto the board:
    - `<refs>/reviewer-rubric.md` ([references/reviewer-rubric.md](references/reviewer-rubric.md))
    - `<refs>/triage-protocol.md` ([references/triage-protocol.md](references/triage-protocol.md))
    - `<refs>/fixer-protocol.md` ([references/fixer-protocol.md](references/fixer-protocol.md))
-4. Create a per-run scratch directory outside the repo (`<appDataDir>/brain/<conversation-id>/scratch/review-fix-plan/`) so full payloads stay off the swarm board.
+4. **Lean batched Setup (before the first `swarm` `action: "add"`):** Because the first `swarm add` injects board tools on the next wakeup (rebuilding the coordinator prompt prefix once), keep coordinator Setup context minimal. In a single setup turn, create the per-run scratch directory outside the repo (`<appDataDir>/brain/<conversation-id>/scratch/review-fix-plan/`), list existing on-disk repo rule/skill paths, capture the Iteration 1 baseline (`git status --porcelain`, `git rev-parse HEAD`, and target plan SHA-256), and read only the plan's top header lines (~1–25) if needed to detect a linked spec path. **Do NOT** preload full target plan/spec bodies, full repo rule/skill files, or `<refs>/*.md` into the coordinator — workers read them directly by path.
 
 > **Session hygiene:** Run `/dev-kit:review-fix-plan <target-plan-path>` in a **fresh session** (or after `/compact`) so the coordinator does not carry heavy brainstorming/planning history across turns, and run `/dev-kit:swarm-sdd` in a **separate fresh session** afterward so SDD starts with zero chat history and a clean board.
 
@@ -62,7 +62,7 @@ Use any file path in `$ARGUMENTS` as the target document and apply any focus ins
   - **Board hygiene, scratch handoff & lean coordinator:** Never paste rubrics, full findings, diffs, or recaps onto the board — pass resolved absolute paths to `<refs>/*.md` and `<scratch>/*.md`. Every worker must post **only** the 1-line completion notice defined in its reference file or brief. Keep coordinator context lean:
     - Batch independent turn-boundary bookkeeping calls (e.g., killing retired lenses alongside running the baseline `git status --porcelain` + plan hash check and reading `<scratch>/iter-<N>-merged-findings.md` in one turn).
     - **Batch partial wakeups:** When `K` active reviewers are running and a wakeup reports `latest message is #<H>` where `H - dispatch_seq < K` (more reviewers are still running), call `read_board(since: L)` **and** `swarm_wait(since: H, mentions_only: true)` in the same turn so intermediate completions take 1 turn instead of 2.
-    - **Avoid mid-loop user text turns** while workers are active (park directly via `swarm_wait` to preserve coordinator KV cache), and **skip redundant final `swarm status`** once all `kill` calls have already returned `{"status":"killed"}`.
+    - **Avoid mid-loop user text turns & command polling:** Park directly via `swarm_wait` while workers are active to preserve coordinator KV cache (note that only the first `swarm add` turn ends normally before board tools activate), **never** poll background `run_command` tasks with `manage_task list` or `swarm_wait` (wait for automatic task-completion notifications), and **skip redundant final `swarm status`** once all `kill` calls have already returned `{"status":"killed"}`.
 
 ## Loop Rules (Strict)
 
@@ -70,7 +70,7 @@ Repeat up to **10 iterations** (unless overridden in `$ARGUMENTS`). Initialize b
 
 ### Step 1: Independent Active-Lens Review (Gemini 4 Neon (High))
 
-1. **Snapshot baseline working tree:** Record `git status --porcelain`, `git rev-parse HEAD`, and the target plan's SHA-256 hash before dispatching Step 1 (so pre-existing uncommitted files are tolerated while unintended mutations by read-only workers are caught, and Iteration 2 can confirm repo `HEAD` is unchanged).
+1. **Snapshot baseline working tree:** Record `git status --porcelain`, `git rev-parse HEAD`, and the target plan's SHA-256 hash before dispatching Step 1 (on Iteration 1, reuse the baseline already captured in Target Resolution #4; on Iteration 2+, batch this check with Step 3's plan diff generation) so pre-existing uncommitted files are tolerated while unintended mutations by read-only workers are caught, and Iteration 2 can confirm repo `HEAD` is unchanged.
 2. **Dispatch active lens reviewers simultaneously:**
    - **Iteration 1 (all 4 fresh cold-start lenses):** Spawn `rev-i1-lens-a`, `rev-i1-lens-b`, `rev-i1-lens-c`, and `rev-i1-lens-d` simultaneously via `swarm` `action: "add"` (`workspace: "inherit"`, **Gemini 4 Neon (High)**, fallback **Gemini 4 Neon** — cold-start, no `fork`). Never include prior findings or chat recap:
      - `rev-i1-lens-a` → `<scratch>/iter-1-lens-a.md` (**Lens A**)

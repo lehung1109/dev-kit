@@ -1,0 +1,952 @@
+#!/usr/bin/env node
+/**
+ * Cross-platform Node.js helper for /dev-kit:swarm-sdd.
+ * Replaces superpowers' bash SDD scripts (sdd-workspace, task-brief, review-package)
+ * so Windows Sandbox runs never fail on Git Bash / MSYS2 NtCreateDirectoryObject.
+ */
+
+import { spawnSync } from 'node:child_process';
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+
+function fail(message, code = 2) {
+  process.stderr.write(`${message}\n`);
+  process.exit(code);
+}
+
+function toPosixPath(p) {
+  return p.replaceAll('\\', '/');
+}
+
+function runGit(args, cwd, allowFail = false) {
+  const res = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+
+  if (res.error) {
+    fail(`git failed: ${res.error.message}`, 2);
+  }
+
+  if (res.status !== 0 && !allowFail) {
+    const errText = (res.stderr || res.stdout || '').trim();
+    fail(errText || `git ${args.join(' ')} exited with ${res.status}`, res.status || 1);
+  }
+
+  return res;
+}
+
+function resolveRepoRoot(cwd) {
+  const res = runGit(['rev-parse', '--show-toplevel'], cwd, true);
+
+  if (res.status !== 0 || !res.stdout.trim()) {
+    fail('sdd-ops: not inside a git repository', 2);
+  }
+
+  return realpathSync(res.stdout.trim());
+}
+
+/**
+ * Normalize a plan path (even if the plan file or its parent directory was deleted)
+ * by resolving the deepest existing ancestor via realpathSync, then re-attaching
+ * the remaining lexical segments.
+ */
+function normalizePlanPath(planArg, cwd) {
+  const abs = isAbsolute(planArg) ? resolve(planArg) : resolve(cwd, planArg);
+  const missingSegments = [];
+  let probe = abs;
+
+  while (!existsSync(probe)) {
+    const parent = dirname(probe);
+
+    if (parent === probe) {
+      fail(`no such plan file: ${planArg}`, 2);
+    }
+
+    missingSegments.unshift(basename(probe));
+    probe = parent;
+  }
+
+  const realAncestor = realpathSync(probe);
+  return missingSegments.length > 0 ? join(realAncestor, ...missingSegments) : realAncestor;
+}
+
+function computePlanId(planAbs, repoRoot) {
+  const posixPlan = toPosixPath(planAbs);
+  const posixRoot = toPosixPath(repoRoot).replace(/\/+$/, '');
+  const isWin = process.platform === 'win32';
+  const comparePlan = isWin ? posixPlan.toLowerCase() : posixPlan;
+  const compareRoot = isWin ? posixRoot.toLowerCase() : posixRoot;
+
+  if (comparePlan.startsWith(`${compareRoot}/`)) {
+    return posixPlan.slice(posixRoot.length + 1);
+  }
+
+  return posixPlan;
+}
+
+function readMarker(markerPath) {
+  return readFileSync(markerPath, 'utf8').replace(/\r?\n$/, '');
+}
+
+function findClaimedWorkspace(baseDir, slug, parentName, planId) {
+  const candidates = [join(baseDir, slug), join(baseDir, `${slug}-${parentName}`)];
+
+  for (let i = 2; i <= 100; i += 1) {
+    candidates.push(join(baseDir, `${slug}-${parentName}-${i}`));
+  }
+
+  for (const cand of candidates) {
+    const marker = join(cand, 'plan-path');
+
+    if (existsSync(marker) && statSync(marker).isFile() && readMarker(marker) === planId) {
+      return cand;
+    }
+  }
+
+  return null;
+}
+
+function claimWorkspaceCandidate(cand, planId) {
+  if (existsSync(cand) && !statSync(cand).isDirectory()) {
+    return false;
+  }
+
+  mkdirSync(cand, { recursive: true });
+  const marker = join(cand, 'plan-path');
+
+  if (existsSync(marker)) {
+    return statSync(marker).isFile() && readMarker(marker) === planId;
+  }
+
+  try {
+    writeFileSync(marker, `${planId}\n`, { encoding: 'utf8', flag: 'wx' });
+    return true;
+  } catch {
+    return existsSync(marker) && statSync(marker).isFile() && readMarker(marker) === planId;
+  }
+}
+
+function resolveWorkspace(planArg, cwd, { create = true } = {}) {
+  if (existsSync(planArg) && !statSync(planArg).isFile()) {
+    fail(`no such plan file: ${planArg}`, 2);
+  }
+
+  const planAbs = normalizePlanPath(planArg, cwd);
+  const fileName = basename(planAbs);
+  const slug = fileName.endsWith('.md') ? fileName.slice(0, -3) : fileName;
+
+  if (!slug || slug === '.' || slug === '..') {
+    fail(`cannot derive a workspace name from: ${planArg}`, 2);
+  }
+
+  const repoRoot = resolveRepoRoot(cwd);
+  const baseDir = join(repoRoot, '.superpowers', 'sdd');
+  const planId = computePlanId(planAbs, repoRoot);
+  const parentName = basename(dirname(planAbs));
+
+  if (!existsSync(planAbs)) {
+    const claimed = existsSync(baseDir)
+      ? findClaimedWorkspace(baseDir, slug, parentName, planId)
+      : null;
+
+    if (claimed) {
+      return { workspace: claimed, repoRoot, planAbs, planExists: false };
+    }
+
+    fail(`no such plan file: ${planArg}`, 2);
+  }
+
+  if (!create) {
+    const claimed = existsSync(baseDir)
+      ? findClaimedWorkspace(baseDir, slug, parentName, planId)
+      : null;
+    return { workspace: claimed, repoRoot, planAbs, planExists: true };
+  }
+
+  mkdirSync(baseDir, { recursive: true });
+  const gitignorePath = join(baseDir, '.gitignore');
+
+  if (!existsSync(gitignorePath)) {
+    try {
+      writeFileSync(gitignorePath, '*\n', { encoding: 'utf8', flag: 'wx' });
+    } catch {
+      // Another process created .gitignore concurrently; preserve it.
+    }
+  }
+
+  const candidates = [join(baseDir, slug), join(baseDir, `${slug}-${parentName}`)];
+
+  for (let i = 2; i <= 100; i += 1) {
+    candidates.push(join(baseDir, `${slug}-${parentName}-${i}`));
+  }
+
+  for (const cand of candidates) {
+    if (claimWorkspaceCandidate(cand, planId)) {
+      return { workspace: cand, repoRoot, planAbs, planExists: true };
+    }
+  }
+
+  fail(`sdd-ops: exceeded 100 workspace candidates for ${slug}`, 2);
+}
+
+// --- Markdown plan parser (linear-time, non-regex structural checks) ---
+
+function countLeadingChar(str, ch) {
+  let i = 0;
+
+  while (i < str.length && str.charCodeAt(i) === ch.charCodeAt(0)) {
+    i += 1;
+  }
+
+  return i;
+}
+
+function isAsciiLetter(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiDigit(code) {
+  return code >= 48 && code <= 57;
+}
+
+function isWhitespaceChar(code) {
+  return code === 32 || code === 9;
+}
+
+function parseHeading(line) {
+  const level = countLeadingChar(line, '#');
+
+  if (level === 0 || level >= line.length || !isWhitespaceChar(line.charCodeAt(level))) {
+    return null;
+  }
+
+  let idx = level;
+
+  while (idx < line.length && isWhitespaceChar(line.charCodeAt(idx))) {
+    idx += 1;
+  }
+
+  const text = line.slice(idx);
+
+  if (text.length === 0) {
+    return null;
+  }
+
+  return { level, text };
+}
+
+function parseTaskHeadingId(line) {
+  const heading = parseHeading(line);
+
+  if (!heading || !heading.text.startsWith('Task')) {
+    return '';
+  }
+
+  if (heading.text.length <= 4 || !isWhitespaceChar(heading.text.charCodeAt(4))) {
+    return '';
+  }
+
+  let idx = 4;
+
+  while (idx < heading.text.length && isWhitespaceChar(heading.text.charCodeAt(idx))) {
+    idx += 1;
+  }
+
+  // Match dot-separated alphanumeric segments (`3`, `6b`, `A1`, `2.1`) containing at least one digit.
+  let end = idx;
+  let hasDigit = false;
+  let prevWasDot = true;
+
+  while (end < heading.text.length) {
+    const code = heading.text.charCodeAt(end);
+
+    if (isAsciiDigit(code)) {
+      hasDigit = true;
+      prevWasDot = false;
+      end += 1;
+    } else if (isAsciiLetter(code)) {
+      prevWasDot = false;
+      end += 1;
+    } else if (code === 46 && !prevWasDot) {
+      prevWasDot = true;
+      end += 1;
+    } else {
+      break;
+    }
+  }
+
+  if (prevWasDot && end > idx) {
+    end -= 1;
+  }
+
+  if (!hasDigit || end === idx) {
+    return '';
+  }
+
+  return heading.text.slice(idx, end);
+}
+
+function isTaskShapedHeading(line) {
+  const heading = parseHeading(line);
+
+  if (!heading) {
+    return false;
+  }
+
+  let idx = 0;
+
+  while (idx < heading.text.length && !isWhitespaceChar(heading.text.charCodeAt(idx))) {
+    idx += 1;
+  }
+
+  while (idx < heading.text.length && isWhitespaceChar(heading.text.charCodeAt(idx))) {
+    idx += 1;
+  }
+
+  if (idx >= heading.text.length) {
+    return false;
+  }
+
+  let end = idx;
+  let hasDigit = false;
+
+  while (end < heading.text.length) {
+    const code = heading.text.charCodeAt(end);
+
+    if (isAsciiDigit(code)) {
+      hasDigit = true;
+      end += 1;
+    } else if (isAsciiLetter(code) || code === 46) {
+      end += 1;
+    } else {
+      break;
+    }
+  }
+
+  return hasDigit && end > idx;
+}
+
+const PHASE_PREFIXES = [
+  'Chunk',
+  'Phase',
+  'Wave',
+  'Stage',
+  'Part',
+  'Milestone',
+  'Batch',
+  'Group',
+];
+
+function isPhaseIntroHeading(line) {
+  const heading = parseHeading(line);
+
+  if (!heading) {
+    return false;
+  }
+
+  for (const prefix of PHASE_PREFIXES) {
+    if (!heading.text.startsWith(prefix)) {
+      continue;
+    }
+
+    const rest = heading.text.slice(prefix.length);
+
+    if (rest.length === 0) {
+      continue;
+    }
+
+    let i = 0;
+
+    while (i < rest.length && isWhitespaceChar(rest.charCodeAt(i))) {
+      i += 1;
+    }
+
+    if (i >= rest.length) {
+      continue;
+    }
+
+    const ch = rest[i];
+
+    if (ch === ':' || ch === '—' || ch === '–' || ch === '-') {
+      return true;
+    }
+
+    if (i > 0 && (isAsciiDigit(rest.charCodeAt(i)) || isAsciiLetter(rest.charCodeAt(i)))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function stepCodeFence(line, fence, lineNo) {
+  const lead = countLeadingChar(line, ' ');
+
+  if (!fence.in) {
+    if (lead <= 3) {
+      const rest = line.slice(lead);
+
+      if (rest.startsWith('```')) {
+        const len = countLeadingChar(rest, '`');
+        const info = rest.slice(len);
+
+        if (!info.includes('`')) {
+          fence.in = true;
+          fence.ch = '`';
+          fence.len = len;
+          fence.line = lineNo;
+          fence.hidden = false;
+        }
+      } else if (rest.startsWith('~~~')) {
+        const len = countLeadingChar(rest, '~');
+        fence.in = true;
+        fence.ch = '~';
+        fence.len = len;
+        fence.line = lineNo;
+        fence.hidden = false;
+      }
+    }
+  } else if (lead <= 3) {
+    const rest = line.slice(lead);
+    const len = countLeadingChar(rest, fence.ch);
+
+    if (len >= fence.len && rest.slice(len).trim() === '') {
+      fence.in = false;
+    }
+  }
+
+  if (fence.in && parseTaskHeadingId(line) !== '') {
+    fence.hidden = true;
+  }
+}
+
+function isHorizontalRule(line) {
+  const trimmed = line.trimEnd();
+  return trimmed === '---';
+}
+
+function parsePlan(planText) {
+  const rawLines = planText.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+
+  // Pass 1: find all top-level (non-subtask) task IDs and the last task heading line.
+  const fence1 = { in: false, ch: '', len: 0, line: 0, hidden: false };
+  let lastTaskLine = 0;
+  const topLevelTaskIds = [];
+  let currentTopId = '';
+  let currentTopLevel = 0;
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const lineNo = idx + 1;
+    const line = rawLines[idx];
+    stepCodeFence(line, fence1, lineNo);
+
+    if (!fence1.in) {
+      const tid = parseTaskHeadingId(line);
+
+      if (tid !== '') {
+        lastTaskLine = lineNo;
+        const hlevel = countLeadingChar(line, '#');
+        const isSubtask =
+          currentTopId !== '' &&
+          hlevel > currentTopLevel &&
+          tid.startsWith(currentTopId) &&
+          tid.length > currentTopId.length &&
+          (isAsciiLetter(tid.charCodeAt(currentTopId.length)) ||
+            tid.charCodeAt(currentTopId.length) === 46);
+
+        if (!isSubtask) {
+          if (!topLevelTaskIds.includes(tid)) {
+            topLevelTaskIds.push(tid);
+          }
+
+          currentTopId = tid;
+          currentTopLevel = hlevel;
+        }
+      }
+    }
+  }
+
+  return { rawLines, lastTaskLine, topLevelTaskIds };
+}
+
+function extractTaskBrief(parsed, planLabel, taskId) {
+  const { rawLines, lastTaskLine } = parsed;
+  const fence = { in: false, ch: '', len: 0, line: 0, hidden: false };
+  const pre = [];
+  const out = [];
+  const warnings = [];
+  const shaped = [];
+
+  let seenTask = false;
+  let tasksCount = 0;
+  let inTask = false;
+  let taskLevel = 0;
+  let taskStartLine = 0;
+  let preambleEmitted = false;
+  let inPhaseIntro = false;
+  let inWorkerQuote = false;
+  let skippedWorkerQuote = false;
+  let stoppedAtFooter = false;
+  let closingHeading = '';
+  let found = false;
+
+  const emitPreamble = () => {
+    let start = 0;
+
+    while (start < pre.length && pre[start].trim() === '') {
+      start += 1;
+    }
+
+    let end = pre.length - 1;
+
+    while (end >= start && (pre[end].trim() === '' || isHorizontalRule(pre[end]))) {
+      end -= 1;
+    }
+
+    if (start <= end) {
+      out.push(
+        '> **From the plan header.** Its Global Constraints bind this task. The',
+        '> rest is context for the whole plan, not work for this task: your',
+        `> requirements are the Task ${taskId} section after the line of dashes.`,
+        '',
+      );
+
+      for (let i = start; i <= end; i += 1) {
+        out.push(pre[i]);
+      }
+
+      out.push('', '---', '');
+    }
+  };
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const lineNo = idx + 1;
+    const line = rawLines[idx];
+    stepCodeFence(line, fence, lineNo);
+
+    if (!fence.in) {
+      const tid = parseTaskHeadingId(line);
+
+      if (tid !== '') {
+        seenTask = true;
+        tasksCount += 1;
+        const hlevel = countLeadingChar(line, '#');
+        const isSubtask =
+          inTask &&
+          hlevel > taskLevel &&
+          tid.startsWith(taskId) &&
+          tid.length > taskId.length &&
+          (isAsciiLetter(tid.charCodeAt(taskId.length)) ||
+            tid.charCodeAt(taskId.length) === 46);
+
+        if (!isSubtask) {
+          inTask = tid === taskId;
+          taskLevel = hlevel;
+
+          if (inTask) {
+            taskStartLine = lineNo;
+
+            if (!preambleEmitted) {
+              emitPreamble();
+              preambleEmitted = true;
+            }
+          }
+        }
+      } else {
+        if (shaped.length < 5 && isTaskShapedHeading(line)) {
+          shaped.push(line);
+        }
+
+        if (inTask && (taskStartLine === lastTaskLine || lineNo > lastTaskLine)) {
+          const heading = parseHeading(line);
+
+          if (heading && heading.level <= taskLevel) {
+            closingHeading = line;
+            warnings.push(
+              `task-brief: Task ${taskId} is the plan's last task; its brief ends before the plan-level heading "${line}", and the plan from that heading on is in no brief`,
+            );
+            inTask = false;
+            stoppedAtFooter = true;
+          }
+        }
+      }
+    }
+
+    if (!seenTask) {
+      if (!fence.in && isPhaseIntroHeading(line)) {
+        inPhaseIntro = true;
+      }
+
+      if (!inPhaseIntro) {
+        if (!fence.in && line.startsWith('>') && line.slice(1).trimStart().startsWith('**For agentic workers:**')) {
+          inWorkerQuote = true;
+          skippedWorkerQuote = true;
+          continue;
+        }
+
+        if (inWorkerQuote) {
+          if (!fence.in && line.startsWith('>')) {
+            continue;
+          }
+
+          inWorkerQuote = false;
+
+          if (
+            line.trim() === '' &&
+            skippedWorkerQuote &&
+            (pre.length === 0 || pre[pre.length - 1].trim() === '')
+          ) {
+            skippedWorkerQuote = false;
+            continue;
+          }
+        }
+
+        skippedWorkerQuote = false;
+        pre.push(line);
+      }
+
+      continue;
+    }
+
+    if (inTask) {
+      out.push(line);
+      found = true;
+    }
+  }
+
+  const fenceLoc = `the code fence opened at line ${fence.line} of ${planLabel} never closes`;
+
+  if (fence.in && fence.hidden && (inTask || stoppedAtFooter || !found)) {
+    const msg = `task-brief: ${fenceLoc}, so no Task heading after it can be seen; close that fence in the plan and rerun`;
+
+    if (inTask || stoppedAtFooter) {
+      fail(msg, 4);
+    }
+
+    warnings.push(msg);
+  } else if (fence.in && inTask) {
+    warnings.push(`task-brief: warning: ${fenceLoc}; it hides no Task heading, so this brief is complete`);
+  }
+
+  if (tasksCount === 0 && shaped.length > 0 && !(fence.in && fence.hidden)) {
+    warnings.push(
+      'task-brief: no task headings found. Task headings must use the English word "Task" ("### Task 1: ..."), even when the rest of the plan is in another language. Headings shaped like tasks:',
+      ...shaped.map((h) => `  ${h}`),
+    );
+  }
+
+  return { content: out.length > 0 ? `${out.join('\n')}\n` : '', lines: out.length, warnings, closingHeading, found };
+}
+
+function writeAtomic(targetPath, content) {
+  if (existsSync(targetPath)) {
+    const st = lstatSync(targetPath);
+
+    if (st.isDirectory()) {
+      fail(`sdd-ops: output path is a directory: ${targetPath}`, 2);
+    }
+
+    if (st.isSymbolicLink() || !st.isFile()) {
+      fail(`sdd-ops: output path is a symlink or special file: ${targetPath}`, 2);
+    }
+  }
+
+  const outDir = dirname(targetPath);
+
+  if (!existsSync(outDir) || !statSync(outDir).isDirectory()) {
+    fail(`sdd-ops: output directory does not exist: ${outDir}`, 2);
+  }
+
+  const tmpPath = join(outDir, `.sdd-ops.${process.pid}.${Date.now()}.tmp`);
+
+  try {
+    writeFileSync(tmpPath, content, 'utf8');
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    if (existsSync(tmpPath)) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failure on error path.
+      }
+    }
+
+    throw err;
+  }
+}
+
+// --- Subcommands ---
+
+function cmdWorkspace(planArg, cwd) {
+  const { workspace } = resolveWorkspace(planArg, cwd);
+  process.stdout.write(`${toPosixPath(workspace)}\n`);
+}
+
+function cmdSetup(planArg, cwd) {
+  const { workspace, repoRoot, planAbs, planExists } = resolveWorkspace(planArg, cwd);
+
+  if (!planExists) {
+    fail(`no such plan file: ${planArg}`, 2);
+  }
+
+  const branch = runGit(['branch', '--show-current'], repoRoot).stdout.trim();
+  const head = runGit(['rev-parse', 'HEAD'], repoRoot).stdout.trim();
+  const shortHead = runGit(['rev-parse', '--short', 'HEAD'], repoRoot).stdout.trim();
+  const statusOut = runGit(['status', '--porcelain'], repoRoot).stdout;
+  const dirtyCount = statusOut.split(/\r?\n/).filter((l) => l.length > 0).length;
+
+  const progressExists = existsSync(join(workspace, 'progress.md'));
+  const conventionsExists = existsSync(join(workspace, 'project-conventions.md'));
+
+  const planText = readFileSync(planAbs, 'utf8');
+  const parsed = parsePlan(planText);
+
+  if (parsed.topLevelTaskIds.length === 0) {
+    fail(`sdd-ops: no Task headings found in ${planArg}`, 3);
+  }
+
+  const briefLines = [];
+  let closingHeading = '';
+
+  for (const tid of parsed.topLevelTaskIds) {
+    const result = extractTaskBrief(parsed, planArg, tid);
+
+    for (const w of result.warnings) {
+      process.stderr.write(`${w}\n`);
+    }
+
+    if (!result.found || result.content.length === 0) {
+      fail(`task ${tid} not found in ${planArg}`, 3);
+    }
+
+    const outPath = join(workspace, `task-${tid}-brief.md`);
+    writeAtomic(outPath, result.content);
+    briefLines.push(`BRIEF_${tid}=${toPosixPath(outPath)} (${result.lines} lines)`);
+
+    if (result.closingHeading) {
+      closingHeading = result.closingHeading;
+    }
+  }
+
+  const output = [
+    `WORKSPACE=${toPosixPath(workspace)}`,
+    `REPO_ROOT=${toPosixPath(repoRoot)}`,
+    `BRANCH=${branch}`,
+    `HEAD=${head}`,
+    `SHORT_HEAD=${shortHead}`,
+    `DIRTY_COUNT=${dirtyCount}`,
+    `PROGRESS_EXISTS=${progressExists}`,
+    `CONVENTIONS_EXISTS=${conventionsExists}`,
+    `TASKS=${parsed.topLevelTaskIds.join(',')}`,
+    `TASK_COUNT=${parsed.topLevelTaskIds.length}`,
+    ...briefLines,
+  ];
+
+  if (closingHeading) {
+    output.push(`CLOSING_HEADING=${closingHeading}`);
+  }
+
+  process.stdout.write(`${output.join('\n')}\n`);
+}
+
+function cmdTaskBrief(planArg, taskId, outArg, cwd) {
+  const { workspace, planAbs, planExists } = resolveWorkspace(planArg, cwd);
+
+  if (!planExists) {
+    const cached = join(workspace, `task-${taskId}-brief.md`);
+
+    if (existsSync(cached) && statSync(cached).size > 0) {
+      process.stderr.write(`task-brief: warning: ${planArg} not found; serving cached brief\n`);
+      const target = outArg ? resolve(cwd, outArg) : cached;
+
+      if (resolve(target) !== resolve(cached)) {
+        copyFileSync(cached, target);
+      }
+
+      const lineCount = readFileSync(cached, 'utf8').split('\n').length - 1;
+      process.stdout.write(`wrote ${toPosixPath(target)}: ${lineCount} lines\n`);
+      return;
+    }
+
+    fail(`no such plan file: ${planArg}`, 2);
+  }
+
+  const outPath = outArg ? resolve(cwd, outArg) : join(workspace, `task-${taskId}-brief.md`);
+  const parsed = parsePlan(readFileSync(planAbs, 'utf8'));
+  const result = extractTaskBrief(parsed, planArg, taskId);
+
+  for (const w of result.warnings) {
+    process.stderr.write(`${w}\n`);
+  }
+
+  if (!result.found || result.content.length === 0) {
+    fail(`task ${taskId} not found in ${planArg} (no heading matching 'Task ${taskId}')`, 3);
+  }
+
+  writeAtomic(outPath, result.content);
+  process.stdout.write(`wrote ${toPosixPath(outPath)}: ${result.lines} lines\n`);
+}
+
+function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd) {
+  const resolvedHeadRef = headRef || 'HEAD';
+  const { workspace, repoRoot } = resolveWorkspace(planArg, cwd);
+
+  const verifyBase = runGit(['rev-parse', '--verify', '--quiet', `${baseRef}^{commit}`], repoRoot, true);
+
+  if (verifyBase.status !== 0) {
+    fail(`bad BASE: ${baseRef}`, 2);
+  }
+
+  const verifyHead = runGit(['rev-parse', '--verify', '--quiet', `${resolvedHeadRef}^{commit}`], repoRoot, true);
+
+  if (verifyHead.status !== 0) {
+    fail(`bad HEAD: ${resolvedHeadRef}`, 2);
+  }
+
+  const baseFull = verifyBase.stdout.trim();
+  const headFull = verifyHead.stdout.trim();
+
+  const ancestorCheck = runGit(['merge-base', '--is-ancestor', baseFull, headFull], repoRoot, true);
+
+  if (ancestorCheck.status !== 0) {
+    fail(`HEAD is not a descendant of BASE: ${baseRef}..${resolvedHeadRef}`, 3);
+  }
+
+  const commitCount = Number(runGit(['rev-list', '--count', `${baseFull}..${headFull}`], repoRoot).stdout.trim());
+
+  if (!Number.isFinite(commitCount) || commitCount <= 0) {
+    fail(`empty commit range: ${baseRef}..${resolvedHeadRef}`, 3);
+  }
+
+  const baseShort = runGit(['rev-parse', '--short', baseFull], repoRoot).stdout.trim();
+  const headShort = runGit(['rev-parse', '--short', headFull], repoRoot).stdout.trim();
+  const outPath = outArg
+    ? resolve(cwd, outArg)
+    : join(workspace, `review-${baseShort}..${headShort}.diff`);
+
+  const logOut = runGit(['log', '--format=medium', `${baseFull}..${headFull}`], repoRoot).stdout;
+  const statOut = runGit(['diff', '--stat', `${baseFull}..${headFull}`], repoRoot).stdout;
+  const diffOut = runGit(['diff', '-U10', `${baseFull}..${headFull}`], repoRoot).stdout;
+  const statusOut = runGit(['status', '--porcelain'], repoRoot).stdout;
+  const dirtyCount = statusOut.split(/\r?\n/).filter((l) => l.length > 0).length;
+
+  const pkgContent = [
+    `# Review package: ${baseFull}..${headFull}`,
+    '',
+    '## Commits',
+    logOut.trimEnd(),
+    '',
+    '## Files changed',
+    statOut.trimEnd(),
+    '',
+    '## Diff',
+    diffOut.trimEnd(),
+    '',
+  ].join('\n');
+
+  writeAtomic(outPath, pkgContent);
+  const bytes = Buffer.byteLength(pkgContent, 'utf8');
+
+  process.stdout.write(
+    [
+      `DIFF_PATH=${toPosixPath(outPath)}`,
+      `BASE=${baseFull}`,
+      `HEAD=${headFull}`,
+      `SHORT_BASE=${baseShort}`,
+      `SHORT_HEAD=${headShort}`,
+      `COMMITS=${commitCount}`,
+      `BYTES=${bytes}`,
+      `DIRTY_COUNT=${dirtyCount}`,
+    ].join('\n') + '\n',
+  );
+}
+
+function cmdCleanup(planArg, cwd) {
+  const { workspace } = resolveWorkspace(planArg, cwd, { create: false });
+
+  if (!workspace || !existsSync(workspace)) {
+    process.stdout.write('REMOVED=false\n');
+    return;
+  }
+
+  rmSync(workspace, { recursive: true, force: true });
+  process.stdout.write(`REMOVED=true\nWORKSPACE=${toPosixPath(workspace)}\n`);
+}
+
+// --- CLI Entrypoint ---
+
+function main() {
+  const argv = process.argv.slice(2);
+
+  if (argv.length === 0 || argv[0] === '--help' || argv[0] === '-h') {
+    process.stdout.write(
+      [
+        'Usage:',
+        '  node sdd-ops.mjs setup [-C DIR] PLAN_FILE',
+        '  node sdd-ops.mjs workspace [-C DIR] PLAN_FILE',
+        '  node sdd-ops.mjs task-brief [-C DIR] PLAN_FILE TASK_ID [OUTFILE]',
+        '  node sdd-ops.mjs review-package [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
+        '  node sdd-ops.mjs cleanup [-C DIR] PLAN_FILE',
+      ].join('\n') + '\n',
+    );
+    process.exit(0);
+  }
+
+  const subcommand = argv[0];
+  let rest = argv.slice(1);
+  let cwd = process.cwd();
+
+  if (rest[0] === '-C') {
+    if (!rest[1] || !existsSync(rest[1]) || !statSync(rest[1]).isDirectory()) {
+      fail(`bad -C directory: ${rest[1] ?? ''}`, 2);
+    }
+
+    cwd = resolve(rest[1]);
+    rest = rest.slice(2);
+  }
+
+  switch (subcommand) {
+    case 'workspace':
+      if (rest.length !== 1) fail('usage: sdd-ops.mjs workspace [-C DIR] PLAN_FILE', 2);
+      cmdWorkspace(rest[0], cwd);
+      break;
+    case 'setup':
+      if (rest.length !== 1) fail('usage: sdd-ops.mjs setup [-C DIR] PLAN_FILE', 2);
+      cmdSetup(rest[0], cwd);
+      break;
+    case 'task-brief':
+      if (rest.length < 2 || rest.length > 3) {
+        fail('usage: sdd-ops.mjs task-brief [-C DIR] PLAN_FILE TASK_ID [OUTFILE]', 2);
+      }
+      cmdTaskBrief(rest[0], rest[1], rest[2], cwd);
+      break;
+    case 'review-package':
+      if (rest.length < 2 || rest.length > 4) {
+        fail('usage: sdd-ops.mjs review-package [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]', 2);
+      }
+      cmdReviewPackage(rest[0], rest[1], rest[2], rest[3], cwd);
+      break;
+    case 'cleanup':
+      if (rest.length !== 1) fail('usage: sdd-ops.mjs cleanup [-C DIR] PLAN_FILE', 2);
+      cmdCleanup(rest[0], cwd);
+      break;
+    default:
+      fail(`unknown subcommand: ${subcommand}`, 2);
+  }
+}
+
+main();

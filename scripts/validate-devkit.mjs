@@ -53,25 +53,28 @@ function extractFrontmatter(content) {
   return normalized.slice(4, endIndex);
 }
 
-function extractReferenceLinks(content) {
+function extractSkillAssetLinks(content) {
   const links = [];
-  let cursor = 0;
 
-  while (cursor < content.length) {
-    const open = content.indexOf('(references/', cursor);
+  for (const prefix of ['(references/', '(scripts/']) {
+    let cursor = 0;
 
-    if (open === -1) {
-      break;
+    while (cursor < content.length) {
+      const open = content.indexOf(prefix, cursor);
+
+      if (open === -1) {
+        break;
+      }
+
+      const close = content.indexOf(')', open + 1);
+
+      if (close === -1) {
+        break;
+      }
+
+      links.push(content.slice(open + 1, close));
+      cursor = close + 1;
     }
-
-    const close = content.indexOf(')', open + 1);
-
-    if (close === -1) {
-      break;
-    }
-
-    links.push(content.slice(open + 1, close));
-    cursor = close + 1;
   }
 
   return links;
@@ -155,11 +158,11 @@ if (!existsSync(skillsDir)) {
       }
     }
 
-    for (const refLink of extractReferenceLinks(content)) {
-      const targetPath = join(skillDir, refLink);
+    for (const assetLink of extractSkillAssetLinks(content)) {
+      const targetPath = join(skillDir, assetLink);
 
       if (!existsSync(targetPath)) {
-        fail(`skills/${entry.name}/SKILL.md references missing file "${refLink}".`);
+        fail(`skills/${entry.name}/SKILL.md references missing file "${assetLink}".`);
       }
     }
   }

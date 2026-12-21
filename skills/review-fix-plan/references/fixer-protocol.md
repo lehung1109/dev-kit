@@ -26,6 +26,8 @@ Pure wording polish, typos, formatting tidy-up, or clarifying an already-locked 
 
 ## Reporting & Hygiene Rules
 
+- **No startup `read_board`:** Do **not** call `read_board` when you start — your full brief is already delivered in your initial assignment message.
+- **CLI, search & log hygiene:** On Windows PowerShell 5.1, search recursively via `Get-ChildItem -Path <dir> -File -Recurse | Select-String -Pattern ...` (never `Select-String -Path 'dir/**/*'`). Cap synthetic CLI probes at 2 attempts before falling back to `<tool> explain <rule>` or config inspection. Redirect verbose command output with `$env:NO_COLOR = '1'` to `<scratch>/` and **never** call `read_file` from line 1 on redirected logs — inspect via `Get-Content <log> -Tail 60` or `Select-String -Path <log> -Pattern 'FAIL|ERROR|Error|SyntaxError' -Context 2,4 | Select-Object -Last 40`. Never poll background `run_command` tasks with `swarm_wait` or `manage_task`.
 - Write your fix log, any newly skipped FPs with disk evidence, and the 4-row `Touched Lens Scopes` table to your assigned fix-report path.
 - Never post full diffs or recaps on the swarm board. Post **only** this exact 1-line completion notice:
   `@coordinator Done. Fix report: <fix-report-path> | Fixed: <x>, Skipped false positives: <y>`

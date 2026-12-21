@@ -17,8 +17,9 @@ Keep the generated file compact (**~30–60 lines**) and grounded strictly in li
 - **Test patterns:** <test runner, file naming, mocking/fixture conventions>
 
 ## Per-Task Fast Gates (run by every task implementer before DONE)
+- **Auto-format (run first on touched files, if available):** `<exact scoped auto-format command, e.g. npx biome check --write <files>>`
+- **Affected lint / typecheck:** `<exact scoped lint and typecheck commands (fast checks first)>`
 - **Focused tests:** `<exact command for affected test files/filter>`
-- **Affected typecheck / lint:** `<exact scoped typecheck and lint commands>`
 
 ## Final-Wave Full Gates (run before merge / by final-fixer waves)
 - **Full test suite:** `<exact full test suite command>`
