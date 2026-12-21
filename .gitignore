@@ -4,3 +4,8 @@ Thumbs.db
 .env
 .env.*
 *.local.json
+.agy/
+.superpowers/
+.worktrees/
+*.bak
+*.tmp

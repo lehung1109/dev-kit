@@ -1,22 +1,22 @@
 # Dev Kit (`dev-kit`)
 
-Personal [Antigravity CLI (`agy`)](https://antigravity.google) workflow plugin providing manual plan review-fix loops, Swarm SDD execution, and always-on standalone planning rules.
+Personal [Antigravity CLI (`agy`)](https://antigravity.google) workflow plugin providing manual plan review-fix loops, Swarm SDD execution, and always-on engineering rules.
 
 ## What's Included
 
-- **`skills/review-fix-plan`** (`/dev-kit:review-fix-plan`) — Manual-only slash command that runs an iterative plan review-and-fix loop via an Antigravity Swarm (running a 4-lens parallel fresh review on Iteration 1, retiring lenses that pass post-triage (`0 Critical / 0 Important`), and on Iteration 2+ selectively rerunning only failed lenses plus retired lenses whose scope a fix touched via `Touched Lens Scopes`, alongside an independent triage & Evidence Gate adjudicator (`triage-i<N>`)), pinning **Gemini 4 Neon (High)** (falling back to **Gemini 4 Neon**) for reviewers and escalated fixers (`fixer-i<N>-esc`), **Gemini Helium (High)** (falling back to **Gemini Helium**) for `triage-i<N>` (with coordinator spot-check on dropped/demoted findings) and plan fixers (`fixer-i<N>`), and **Gemini Helium (Low)** (falling back to **Gemini Helium**) for the dedicated stall `monitor` worker (built-in `swarm_monitor`), with file-based scratch handoffs to keep the board clean and fresh-eyes isolated until the plan is ready for `/dev-kit:swarm-sdd`.
-- **`skills/swarm-sdd`** (`/dev-kit:swarm-sdd`) — Manual-only slash command that executes a verified implementation plan using an Antigravity Swarm (Subagent-Driven Development), pinning **Gemini Helium (High)** (falling back to **Gemini Helium**) for initial task implementers, fix rounds 1–2, and `final-fixer`—backed by a coordinator-authored Project Conventions Card, read-before-edit grounding, and a pre-report quality gate—while pinning **Gemini 4 Neon (High)** for all reviewers and escalated implementers/fixers (reasoning `BLOCKED`, task fix rounds 3–5, and final-fix wave 2+), alongside a dedicated stall `monitor` worker (built-in `swarm_monitor`) pinned to **Gemini Helium (Low)** (falling back to **Gemini Helium**).
+- **`skills/review-fix-plan`** (`/dev-kit:review-fix-plan`) — Manual-only slash command that runs an iterative plan review-and-fix loop via an Antigravity Swarm (4-lens parallel fresh review on Iteration 1; selectively rerunning failed or fixer-impacted lenses on Iteration 2+; independent `triage-i<N>` Evidence Gate; baseline working-tree mutation checks; per-skill `references/*.md` handoffs to keep the board clean). Pins **Gemini 4 Neon (High)** (fallback **Gemini 4 Neon**) for reviewers and escalated fixers (`fixer-i<N>-esc`, triggered on any rejected `Critical`/`Important` FP claim regardless of `Fixed` count or on single-attempt Helium persistence), **Gemini Helium (High)** (fallback **Gemini Helium**) for `triage-i<N>` and initial plan fixers (`fixer-i<N>`), and **Gemini Helium (Low)** (fallback **Gemini Helium**) for the stall `monitor` worker (built-in `swarm_monitor`).
+- **`skills/swarm-sdd`** (`/dev-kit:swarm-sdd`) — Manual-only slash command that executes a verified implementation plan using an Antigravity Swarm (delegating to `superpowers:subagent-driven-development` with file-based findings handoffs and per-skill `references/*.md`), pinning **Gemini Helium (High)** (fallback **Gemini Helium**) for initial task implementers, fix rounds 1–2, and Wave 1 `final-fixer`—backed by a coordinator-authored Project Conventions Card splitting **Per-Task Fast Gates** from **Final-Wave Full Gates**, read-before-edit grounding, and a Pre-Report Gate—while pinning **Gemini 4 Neon (High)** for all reviewers and escalated implementers/fixers (reasoning `BLOCKED`, task fix rounds 3–5, and a hard-capped 2-wave final review via `final-fixer-w2` / `final-rereviewer-w2`), alongside a dedicated stall `monitor` worker pinned to **Gemini Helium (Low)** (fallback **Gemini Helium**).
 - **`rules/AGENTS.md`** — Always-on plugin rules enforcing:
   - **Standalone specs & plans:** Pre-flight repo recon, contract-first drafting, zero chat-history or external local-path dependencies, explicit cross-task contracts, and project-native verification gates.
   - **Live external version & API verification:** Checking local lockfiles/manifests and upstream status before making compatibility or deprecation claims.
-  - **O(1) flat CSS selectors:** Direct flat classes (e.g., BEM) over `:is()`, `:where()`, and deep DOM walks, keeping `:has()` as a last resort (unless repo-local rules or linter config require otherwise).
-  - **CSS logical properties:** Flow-relative `*-inline` / `*-block` / `*-start` / `*-end` properties and split logical shorthands over multi-value physical shorthands (allowing uniform single-value shorthands and intrinsically physical media sizing, unless repo-local rules enforce physical properties).
+  - **O(1) flat CSS selectors:** Direct flat classes (e.g., BEM) over `:is()` and deep DOM walks, allowing `:where()` only in zero-specificity CSS reset/base layers, and keeping `:has()` as a last resort (unless repo-local rules or linter config require otherwise).
+  - **CSS logical properties:** Flow-relative `*-inline` / `*-block` / `*-start` / `*-end` properties, split logical shorthands, and the four logical corner properties (`border-*-radius`) for asymmetric `border-radius` (allowing uniform single-value shorthands and intrinsically physical media sizing, unless repo-local rules enforce physical properties).
   - **Minimal regex usage:** Built-in string methods and dedicated parsers first; linear-time, bounded, precompiled patterns only as a last resort.
   - **Progressive DOM enhancement:** Guarding only minimal core elements, wiring optional features locally, and cleaning up pending UI states on early bailout.
   - **Direct canonical imports:** Avoiding pass-through or daisy-chained re-exports across internal modules, treating public-entrypoint re-exports as a last resort (unless repo architecture or framework conventions require barrels/facades).
   - **Simple, evidence-based code:** Direct solutions over premature abstractions, zero fabricated APIs/symbols, and verification via call-site checks and real test/typecheck/lint/build output.
   - **Readable formatting & purposeful comments:** Blank-line separation between logical phases and distinct/multi-line JSX siblings, shallow nesting aligned with repo tooling, and concise *why*-focused comments.
-  - **Clean `diff` presentation for reviews:** Per-file labeled `diff` blocks with 2–3 context lines and no `---`/`+++`/`@@` boilerplate or Before/After duplicates.
+  - **Clean `diff` presentation for reviews (direct chat only):** Per-file labeled `diff` blocks with 2–3 context lines and no `---`/`+++`/`@@` boilerplate or Before/After duplicates in direct user-facing responses (keeping background swarm/subagent reports to concise `file:line` findings).
 
 ## Prerequisites
 
@@ -69,7 +69,7 @@ You can also run `/dev-kit:review-fix-plan` without arguments to target the curr
 /dev-kit:swarm-sdd docs/superpowers/plans/2026-01-01-feature-plan.md
 ```
 
-`/dev-kit:swarm-sdd` coordinates native Antigravity Swarm workers to implement and verify each task in sequence/parallel according to the plan, pinning **Gemini Helium (High)** (falling back to **Gemini Helium**) for initial task implementers, fix rounds 1–2, and `final-fixer` with a coordinator-authored Project Conventions Card, read-before-edit grounding, and a Pre-Report Gate, while pinning **Gemini 4 Neon (High)** for all reviewers and fast escalated implementers/fixers (reasoning `BLOCKED`, task fix rounds 3–5, and final-fix wave 2+), alongside a dedicated stall `monitor` worker (built-in `swarm_monitor`) pinned to **Gemini Helium (Low)** (falling back to **Gemini Helium**).
+`/dev-kit:swarm-sdd` coordinates native Antigravity Swarm workers to implement and verify each task according to the plan, pinning **Gemini Helium (High)** (falling back to **Gemini Helium**) for initial task implementers, fix rounds 1–2, and Wave 1 `final-fixer` with a coordinator-authored Project Conventions Card (splitting Per-Task Fast Gates vs Final-Wave Full Gates), read-before-edit grounding, and a Pre-Report Gate, while pinning **Gemini 4 Neon (High)** for all reviewers and fast escalated implementers/fixers (reasoning `BLOCKED`, task fix rounds 3–5, and Wave 2 `final-fixer-w2`, capped at 2 final-review waves), alongside a dedicated stall `monitor` worker (built-in `swarm_monitor`) pinned to **Gemini Helium (Low)** (falling back to **Gemini Helium**).
 
 ## Adding MCP Servers (Future Extension)
 
@@ -109,6 +109,7 @@ To bundle Model Context Protocol (MCP) servers with this plugin later, add an `m
 
 ```bash
 agy plugin validate --strict .
+node scripts/validate-devkit.mjs
 ```
 
 ## License

@@ -1,0 +1,31 @@
+# Plan Fixer Protocol & Touched Lens Scopes
+
+Reference for `fixer-i<N>` and `fixer-i<N>-esc`. Read this file before editing the plan.
+
+## Mandatory Fix Rules
+
+1. **Read before editing & fix every item in `Verified Findings`:** Inspect the full target plan and any referenced repository files on disk before applying edits. Address every `Critical`, `Important`, `Medium`, and `Minor` item (including demoted-to-`Medium` items); do not defer items.
+2. **Respect triage sections:** Follow `Cross-Lens Conflict Resolutions`. Treat `Dropped False Positives` as read-only audit history (never apply them or count them in `Skipped false positives`).
+3. **Skip only verified false positives:** Skip an item from `Verified Findings` **only** on concrete disk evidence of a false positive missed by triage; log the exact `file:line` or command evidence in your fix report and count **only** those newly rejected items in `Skipped false positives: <y>`.
+4. **Preserve standalone completeness:** Inline concrete values, types, signatures, paths, and decisions directly into the plan. Never use delta phrasing ("updated per review", "as discussed"). Keep cross-task `Interfaces` and verification commands synchronized.
+5. **Scope of edits:** Edit **only** the target plan (plus any linked docs explicitly authorized in `$ARGUMENTS`). Never edit application source code.
+6. **Escalation handoff (`fixer-i<N>-esc` only):** If spawned after a prior Helium fixer (`fixer-i<N>` or `fixer-i<N-1>`), read the prior fix report first, verify what is already on disk, and resolve every remaining/rejected-FP item cleanly without undoing valid fixes.
+
+## Required `Touched Lens Scopes` Table
+
+Append a 4-row `Touched Lens Scopes` table (`Lens`, `Status`: `TOUCHED` | `UNTOUCHED`, `Evidence / Reason`) at the end of your assigned fix report (`<scratch>/iter-<N>-fix-report.md` or `<scratch>/iter-<N>-fix-esc-report.md`):
+
+| Lens | Mark `TOUCHED` when your edits added, removed, or changed... |
+| --- | --- |
+| **Lens A** (Codebase & Tooling Truth) | File path, line range, symbol/export, import, package version/API claim, config/manifest key, CLI script, or verification command |
+| **Lens B** (Spec Coverage & Cross-Task Contracts) | Spec mapping, contract map, task `Interfaces` (`Consumes`/`Produces`), schema/type/signature/CLI flag/test assertion, dependency order, or file ownership |
+| **Lens C** (Project Guardrails & Repo Standards) | Code snippet, CSS/DOM/regex/export/re-export/formatting pattern, repo-rule reference, backward-compat contract, or guardrail-checked gate |
+| **Lens D** (Cold-Start Simulation & Edge Cases) | Task/step add/split/reorder, logic/control-flow/error/rollback change, new config/decision value, or wording that could create ambiguity |
+
+Pure wording polish, typos, formatting tidy-up, or clarifying an already-locked value → `UNTOUCHED`.
+
+## Reporting & Hygiene Rules
+
+- Write your fix log, any newly skipped FPs with disk evidence, and the 4-row `Touched Lens Scopes` table to your assigned fix-report path.
+- Never post full diffs or recaps on the swarm board. Post **only** this exact 1-line completion notice:
+  `@coordinator Done. Fix report: <fix-report-path> | Fixed: <x>, Skipped false positives: <y>`
