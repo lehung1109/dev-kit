@@ -27,7 +27,13 @@ Before committing and reporting `DONE`, execute and log all three sections in yo
    - **Per-task implementers (`impl-task-*`):** Run all **Per-Task Fast Gates** defined in `<workspace>/project-conventions.md` (focused tests + affected lint/typecheck; add broader tests only when the task brief explicitly requires them).
    - **Final-review fixers (`final-fixer*`):** Run **Final-Wave Full Gates** defined in `<workspace>/project-conventions.md` (full test suite + full build/lint/typecheck).
 
-## 4. Strict No-Guessing Escalation & No-Helpers Rule
+## 4. Execution & Context Hygiene
+
+- **No `swarm_wait` polling for terminal commands:** Run long build/test/lint/typecheck commands with `WaitMsBeforeAsync: 10000` (and `NotificationTimeoutSeconds` when appropriate) and wait for automatic task-completion notifications — **never** call `swarm_wait` in a loop to poll background `run_command` tasks.
+- **No unaddressed interim board posts:** Call `post_message` + `swarm_wait` **only** when reporting an explicit status (`DONE`, `DONE_WITH_CONCERNS`, `NEEDS_CONTEXT`, `BLOCKED`) addressed to `@coordinator`. Never post an unaddressed interim status update and park.
+- **Keep context lean:** Use targeted searches and `StartLine`/`EndLine` ranges on large repository files rather than reading entire unrelated files. For verbose test/lint/typecheck output, redirect stdout/stderr to a log file (e.g., under `<workspace>/`) and inspect only failures or the tail instead of dumping full logs into context.
+
+## 5. Strict No-Guessing Escalation & No-Helpers Rule
 
 - If any requirement, cross-task contract, or repository convention is ambiguous or exceeds confidence, stop immediately and return `NEEDS_CONTEXT` or `BLOCKED` with concrete specifics rather than guessing.
 - **No worker-spawned helpers:** Do NOT call `swarm` (`add`) or `invoke_subagent` to spawn helpers or reviewers. Review is dispatched solely by the coordinator.

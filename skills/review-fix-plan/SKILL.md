@@ -8,7 +8,8 @@ description: >-
   parallel reviewers when 2+ lenses are active) until zero post-triage
   Critical/Important issues remain. Pins Gemini 4 Neon (High) for ctx-i<N>,
   reviewers, and escalated fixers, Gemini Helium (High) for triage and plan
-  fixers, and Gemini Helium (Low, else Gemini Helium) for the stall monitor.
+  fixers, and Gemini Helium (Low, else Gemini Helium) for an opt-in stall
+  monitor (disabled by default; coordinator uses bounded swarm_wait checks).
 disable-model-invocation: true
 ---
 
@@ -40,12 +41,12 @@ Use any file path in `$ARGUMENTS` as the target document and apply any focus ins
 - **Startup:**
   1. Set a title via `swarm` `action: "title"` (e.g., `Plan review: <plan-basename>`).
   2. Load/update `swarm_pane` if available.
-  3. Call `swarm` `action: "models"` (`all: true` if needed) once before the first `add` to confirm accepted names for **Gemini 4 Neon (High)** (fallback: **Gemini 4 Neon**), **Gemini Helium (High)**, and **Gemini Helium (Low)** (fallback: **Gemini Helium**).
-  4. If `swarm_monitor` is available, spawn `monitor` (`workspace: "inherit"`, **Gemini Helium (Low)** if listed, else **Gemini Helium**). Its brief must require loading/following `swarm_monitor` (watch stalls, unanswered `@mentions`, unread coordinator posts; no review/triage/fix work; no helpers).
+  3. Call `swarm` `action: "models"` (`all: true` if needed) once before the first `add` to confirm accepted names for **Gemini 4 Neon (High)** (fallback: **Gemini 4 Neon**), **Gemini Helium (High)**, and (when opt-in monitor is requested) **Gemini Helium (Low)** (fallback: **Gemini Helium**).
+  4. **Opt-in stall monitor (disabled by default):** Do **not** spawn `monitor` by default — coordinator uses bounded `swarm_wait` stretches (5–8 min) and checks `swarm` `action: "status"` + `read_board` on timeout. Spawn `monitor` (`workspace: "inherit"`, **Gemini Helium (Low)** if listed, else **Gemini Helium**) **only** when explicitly requested in `$ARGUMENTS` (e.g., `--monitor` / `monitor`) and `swarm_monitor` is available; its brief must follow `swarm_monitor`, **never alert a `working` worker** (nudge only `waiting`/`stopped` workers with unanswered `@mentions` or unread coordinator posts; no review/triage/fix work; no helpers), and coordinator recycles (`kill` + respawn fresh) `monitor` every 3 iterations to prevent O(N²) context bloat.
 
 | Role | Roster Name Pattern | Required Model |
 |------|---------------------|----------------|
-| Stall monitor | `monitor` | **Gemini Helium (Low if available, else Gemini Helium)** |
+| Stall monitor (opt-in only via `$ARGUMENTS`) | `monitor` | **Gemini Helium (Low if available, else Gemini Helium)** |
 | Neutral context primer (only when `active_lenses.length >= 2`) | `ctx-i<N>` | **Gemini 4 Neon (High)** |
 | Active parallel lens reviewers (all 4 on Iteration 1; failed + touched on Iteration 2+) | `rev-i<N>-lens-a`, `rev-i<N>-lens-b`, `rev-i<N>-lens-c`, `rev-i<N>-lens-d` | **Gemini 4 Neon (High)** |
 | Triage & Evidence Gate adjudicator (when raw Critical + Important > 0) | `triage-i<N>` | **Gemini Helium (High if available, else Gemini Helium)** |
@@ -58,7 +59,7 @@ Use any file path in `$ARGUMENTS` as the target document and apply any focus ins
   - Never downgrade `ctx-i<N>`, reviewers, or `fixer-i<N>-esc` below **Gemini 4 Neon (High)** (fallback **Gemini 4 Neon**), and never downgrade `triage-i<N>` or `fixer-i<N>` below **Gemini Helium (High)** (fallback **Gemini Helium** — never use `Medium` or `Low` for non-monitor workers).
   - **Strict fork isolation:** Only active `rev-i<N>-lens-*` reviewers within Iteration `N` may `fork: "ctx-i<N>"` (same model: **Gemini 4 Neon (High)**). Never `fork: "coordinator"`, never fork across different models, and never fork `triage-i<N>`, `fixer-i<N>`, `fixer-i<N>-esc`, or any Iteration `N+1` worker from `ctx-i<N>` or each other.
   - **No worker-spawned helpers (include in every brief):** *"Do NOT call `swarm` (`add`) or `invoke_subagent` to spawn helpers, reviewers, triage workers, or fixers. All workers are dispatched solely by the coordinator."*
-  - **Board hygiene & scratch handoff:** Never paste rubrics, full findings, diffs, or recaps onto the board — pass resolved absolute paths to `<refs>/*.md` and `<scratch>/*.md`. Every worker must post **only** the 1-line completion notice defined in its reference file.
+  - **Board hygiene, scratch handoff & lean coordinator:** Never paste rubrics, full findings, diffs, or recaps onto the board — pass resolved absolute paths to `<refs>/*.md` and `<scratch>/*.md`. Every worker must post **only** the 1-line completion notice defined in its reference file or brief. Keep coordinator context lean and batch independent turn-boundary bookkeeping calls (e.g., killing completed Step 1/1.5 workers alongside running the baseline `git status --porcelain` + plan hash check and reading `<scratch>/iter-<N>-merged-findings.md` in one turn).
 
 ## Loop Rules (Strict)
 
@@ -78,7 +79,7 @@ Repeat up to **10 iterations** (unless overridden in `$ARGUMENTS`). Initialize b
      - `rev-i<N>-lens-b` → `<scratch>/iter-<N>-lens-b.md` (**Lens B**)
      - `rev-i<N>-lens-c` → `<scratch>/iter-<N>-lens-c.md` (**Lens C**)
      - `rev-i<N>-lens-d` → `<scratch>/iter-<N>-lens-d.md` (**Lens D**)
-   - Each reviewer brief contains **only**: (1) when forked from `ctx-i<N>`, a concise note that the target plan, linked spec (if any), `<refs>/reviewer-rubric.md`, and on-disk active repo rules are already preloaded in its forked context (do **not** re-read unchanged preloaded files unless verifying truncated sections; proceed directly to independent codebase/disk verification for the assigned lens) — or, on cold-start single-lens / fallback spawns, the explicit paths to target plan + linked spec (if any) + active repo rules/skills + `<refs>/reviewer-rubric.md` ("read this first"), (2) `$ARGUMENTS` focus constraints, (3) assigned lens (`Lens A`–`Lens D`), and (4) assigned scratch path, read-only/ignore-board rules, and the no-worker-spawned-helpers rule.
+   - Each reviewer brief contains **only**: (1) when forked from `ctx-i<N>`, a concise note that the target plan, linked spec (if any), `<refs>/reviewer-rubric.md`, and on-disk active repo rules/skills are already preloaded in its forked context (do **not** re-read unchanged preloaded files unless verifying truncated sections; proceed directly to independent codebase/disk verification for the assigned lens) — or, on cold-start single-lens / fallback spawns, the explicit paths to target plan + linked spec (if any) + active repo rules/skills + `<refs>/reviewer-rubric.md` ("read this first"), (2) `$ARGUMENTS` focus constraints, (3) assigned lens (`Lens A`–`Lens D`), and (4) assigned scratch path, read-only/ignore-board rules, and the no-worker-spawned-helpers rule.
    - **Cold-start fallback:** If `ctx-i<N>` fails, reports a mismatched `<k>` count, deviates from read-only neutrality, or `swarm` rejects `fork`, immediately kill `ctx-i<N>` (if alive) plus any partially spawned `rev-i<N>-lens-*`, verify/revert the working tree against the pre-Step-1 baseline, and spawn the active `rev-i<N>-lens-*` workers cold-start without `fork` (logging the fallback in the Iteration Log).
 4. **Cleanup & baseline check:** Kill `ctx-i<N>` (if spawned) together with all spawned active reviewers immediately upon Step 1 completion via `swarm` `action: "kill"`, then verify `git status --porcelain` and the target plan hash still match the pre-Step-1 baseline (if `ctx-i<N>` or any read-only reviewer modified repo files, revert those unintended edits and note the violation before continuing).
 
@@ -127,16 +128,16 @@ Evaluate strictly on **post-triage** `Critical`/`Important` counts:
    - **Compute combined `Touched Lens Scopes`:** If both `fixer-i<N>` and `fixer-i<N>-esc` ran in Iteration `N`, take the **union** of `TOUCHED` lenses across `<scratch>/iter-<N>-fix-report.md` and `<scratch>/iter-<N>-fix-esc-report.md` (so edits made by `fixer-i<N>` before escalation are never lost).
    - **Early `PASSED` exit:** If `failed_active_lenses` is now empty AND every edit made in Iteration `N` (if any) left all 4 lens scopes `UNTOUCHED` (or total `Fixed: 0`), kill the active fixer and **STOP immediately (`PASSED`)** (logging confirmed FPs and `fixer verified 0/0`).
    - Build `touched_retired_lenses`: every lens in `retired_lenses` marked `TOUCHED` in the combined table, **or** whose row is missing/malformed, **or** clearly hit during plan sanity check. Remove them from `retired_lenses` and record them as `Woken` (with short reason) for Iteration `N+1`.
-   - Set `next_active = failed_active_lenses ∪ touched_retired_lenses`, assign `active_lenses = next_active`, and immediately kill `fixer-i<N>` and/or `fixer-i<N>-esc` (keep `monitor` alive).
+   - Set `next_active = failed_active_lenses ∪ touched_retired_lenses`, assign `active_lenses = next_active`, and immediately kill `fixer-i<N>` and/or `fixer-i<N>-esc` (if opt-in `monitor` is running, keep it alive and recycle it every 3 iterations).
 3. Loop back to **Step 1** for `active_lenses`.
 
 ### Safety Stop & Anti-Oscillation
 
-Default cap: **10 iterations** (overridable via `$ARGUMENTS`). Stop, kill all workers (including `monitor`), and escalate if post-triage `Critical`/`Important` remain after max iterations, **or** if Step 2 detects true directional oscillation (the same section pulled in conflicting directions across iterations, including after a retired lens wakes up — even by different lenses) **or** a repeating issue still unresolved *after* a **Gemini 4 Neon (High)** `fixer-i<K>-esc` attempt.
+Default cap: **10 iterations** (overridable via `$ARGUMENTS`). Stop, kill all workers (including opt-in `monitor` if spawned), and escalate if post-triage `Critical`/`Important` remain after max iterations, **or** if Step 2 detects true directional oscillation (the same section pulled in conflicting directions across iterations, including after a retired lens wakes up — even by different lenses) **or** a repeating issue still unresolved *after* a **Gemini 4 Neon (High)** `fixer-i<K>-esc` attempt.
 
 ## Swarm Shutdown & Final Output
 
-1. Kill `monitor` and any remaining worker so zero active workers remain.
+1. Kill opt-in `monitor` (if spawned) and any remaining worker so zero active workers remain.
 2. Output a concise summary with:
    - **Final Status:** `PASSED` (post-triage `0/0`, or fixer-verified `0/0`) or `STOPPED` (max iterations / oscillation / post-Neon persistence).
    - **Iteration Log:** Per round — `Active`, `Retired`, `Woken` (with reason), any `ctx-i<N>` cold-start fallback (if occurred), raw active-lens breakdown, post-triage counts (`Critical / Important / Medium / Minor`, `Demoted`, `Dropped FP`, or `triage skipped (fast-path 0/0)`), fixes applied (noting whether Helium `fixer-i<N>` or Neon High `fixer-i<N>-esc` ran, or `fixer skipped (post-triage 0/0)`), and rejected FPs with evidence.
