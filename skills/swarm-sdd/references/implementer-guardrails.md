@@ -8,6 +8,7 @@ Before editing any file, read:
 1. `<workspace>/project-conventions.md`
 2. Your assigned task brief or findings file (`<workspace>/task-<N>-brief.md`, `<workspace>/task-<N>-fix-r<R>.md`, or `<workspace>/final-fix-w<W>.md`)
 3. The 1–2 canonical sibling/neighbor reference files named by the coordinator (or the closest analogous module/test file for greenfield areas; proceed cleanly if the coordinator states none exists).
+4. **Fix rounds (`task-<N>-fix-r<R>.md` / `final-fix-w<W>.md`):** Read **only** the files and targeted `StartLine`/`EndLine` windows directly implicated by the open findings — do **not** re-read unrelated files end-to-end.
 
 Mirror local codebase patterns instead of inventing new ones.
 
@@ -32,7 +33,7 @@ Before committing and reporting `DONE`, execute and log all three sections in yo
 
 - **No startup `read_board`:** Do **not** call `read_board` when you start — your full assignment brief is already delivered in your initial system message.
 - **No `swarm_wait` or `manage_task` polling for terminal commands:** Run long build/test/lint/typecheck commands with `WaitMsBeforeAsync: 10000` (and `NotificationTimeoutSeconds` when appropriate) and wait for automatic task-completion notifications — **never** call `swarm_wait` or `manage_task` in a loop to poll background `run_command` tasks.
-- **No unaddressed interim board posts:** Call `post_message` + `swarm_wait` **only** when reporting an explicit status (`DONE`, `DONE_WITH_CONCERNS`, `NEEDS_CONTEXT`, `BLOCKED`) addressed to `@coordinator`. Never post an unaddressed interim status update and park.
+- **No unaddressed interim board posts & clean parking:** Call `post_message` + `swarm_wait` **in the same turn** (never emit a follow-up prose turn after `post_message`) **only** when reporting an explicit status (`DONE`, `DONE_WITH_CONCERNS`, `NEEDS_CONTEXT`, `BLOCKED`) addressed to `@coordinator`. Never post an unaddressed interim status update and park.
 - **Keep context lean & inspect logs by tail/search only:**
   - For large repository files (>300 lines, e.g., test suites or legacy stylesheets with embedded assets), search first or follow the coordinator's `StartLine`/`EndLine` hint rather than reading entire unrelated files end-to-end.
   - For verbose test/lint/build output, set `$env:NO_COLOR = '1'` (where supported) and redirect stdout/stderr to a log file under `<workspace>/`. **Never** call `read_file` starting at line 1 on a redirected log file — inspect failures and summaries via `Get-Content <log> -Tail 60` or `Select-String -Path <log> -Pattern 'FAIL|ERROR|Error|SyntaxError' -Context 2,4 | Select-Object -Last 40`.

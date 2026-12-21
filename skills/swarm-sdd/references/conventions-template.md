@@ -2,13 +2,13 @@
 
 Coordinator guide for creating `<workspace>/project-conventions.md` **once** during SDD Setup (after resolving `<workspace>` and before dispatching Task 1). When resuming an existing workspace (`<workspace>/progress.md` exists), reuse `<workspace>/project-conventions.md` if present and create it only if missing.
 
-Keep the generated file compact (**~30–60 lines**) and grounded strictly in live repository files, configs, and scripts.
+Keep the generated file compact (**~30–50 lines**) and grounded strictly in live repository files, configs, and scripts. **Do NOT** copy globally injected `<user_rules>` verbatim (every worker already receives `<user_rules>` in its system prompt) — include only repo-specific rules, conventions, gates, and traps.
 
 ```markdown
 # Project Conventions — <repo-name>
 
-## Active Rules & Guardrails
-- <Hard requirements distilled from AGENTS.md, CLAUDE.md, GEMINI.md, .agents/rules/, .agents/skills/, .github/instructions/, plugin rules/skills, and active global plugin rules>
+## Active Rules & Guardrails (Repo-Specific)
+- <Repo-local requirements distilled from AGENTS.md, CLAUDE.md, GEMINI.md, .agents/rules/, .agents/skills/, and .github/instructions/ — omit rules already injected via global user_rules>
 
 ## Implicit Codebase Conventions
 - **Layout & naming:** <directory structure, file/symbol naming>
