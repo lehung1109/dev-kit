@@ -89,6 +89,9 @@ test('setup extracts all tasks, handles code fences, subtasks, phase headings, a
     assert.equal(kv.IS_WORKTREE, 'false');
     assert.equal(kv.TASKS, '1,2');
     assert.equal(kv.TASK_COUNT, '2');
+    assert.ok(Number(kv.PLAN_LINES) > 20);
+    assert.ok(Number(kv.PLAN_BYTES) > 200);
+    assert.match(kv.BRIEF_1, /\(\d+ lines, \d+ bytes\)$/);
     assert.equal(kv.PROGRESS_EXISTS, 'false');
     assert.equal(kv.CONVENTIONS_EXISTS, 'false');
     assert.equal(kv.CLOSING_HEADING, '### Final Verification');
@@ -148,6 +151,7 @@ test('review-package resolves HEAD, validates range, and cleanup removes only ow
     assert.equal(pkgKv.BASE, baseSha);
     assert.notEqual(pkgKv.HEAD, baseSha);
     assert.ok(Number(pkgKv.LINES) > 5);
+    assert.ok(Number(pkgKv.BYTES) > 50);
     assert.ok(existsSync(pkgKv.DIFF_PATH));
 
     const diffBody = readFileSync(pkgKv.DIFF_PATH, 'utf8');

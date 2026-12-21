@@ -7,12 +7,12 @@ Reference for `rev-task-<N>`, `rerev-task-<N>-r<R>`, `final-reviewer`, `final-re
 - You are strictly **read-only** on the repository — never mutate the working tree, index, `HEAD`, or branch state.
 - **No startup `read_board`:** Do **not** call `read_board` on startup — your full assignment is already in your initial message.
 - **No worker-spawned helpers:** Do **not** call `swarm` (`add`) or `invoke_subagent` to spawn helpers or sub-reviewers. Review is dispatched solely by the coordinator.
-- **Chunked Turn-1 diff reads:** `read_file` returns at most 800 lines per call. When the brief states that the review diff exceeds 800 lines (e.g., `1,551 lines`), read all chunks (`1–800`, `801–1600`, ...) **in parallel on Turn 1** instead of discovering truncation on Turn 2.
+- **Chunked Turn-1 diff/file reads (`> 800 lines` or `> 44 KB`):** `read_file` returns at most **800 lines OR 46,080 bytes (~45 KB)** per call. Whenever the brief states that the review diff, plan, or spec exceeds `800 lines` **or** `44 KB` (e.g., `517 lines, 48 KB` or `1,551 lines`), read all `StartLine`/`EndLine` chunks (e.g., `1–350`, `351–517`, or `1–800`, `801–1600`, ...) **in parallel on Turn 1** instead of discovering truncation on Turn 2.
 
-## 2. Diff-First Review & Verified-HEAD Gate Deduplication
+## 2. Diff-First Review, Search-before-Read & Verified-HEAD Gate Deduplication
 
 - Read the review package diff, brief/spec/plan, report/ledger, and `<workspace>/project-conventions.md` first.
-- **Targeted & batched follow-up reads:** Inspect files outside the diff **only** for a concrete named risk, caller, schema/DTO boundary, or migration check. On >300-line files, read targeted `StartLine`/`EndLine` windows and **batch** multiple windows/files in parallel in one turn (e.g., head + tail of the same file together) rather than reading sequentially one file per turn. Do not crawl unrelated configs or re-read full changed files already shown completely in the diff.
+- **Search-before-Read & batched follow-ups:** Inspect files outside the diff **only** for a concrete named risk, caller, schema/DTO boundary, or migration check. On `> 200`-line files, run read-only `Select-String` first (batching multiple lookups into one command) to locate exact lines, then **batch** parallel `<= 80`-line `StartLine`/`EndLine` windows in one turn rather than scanning large files chunk-by-chunk across sequential turns. Do not crawl unrelated configs or re-read full changed files already shown completely in the diff.
 - **Do not re-run verified `HEAD` gates:** When the brief lists **Verified HEAD Gates** for the exact `HEAD` commit, do **not** re-run identical test, lint, typecheck, or build commands. Run commands only if `HEAD` changed, a report claim looks suspect, or an unverified gap exists.
 - **PowerShell 5.1 search & log-tail hygiene:**
   - Search recursively via `Get-ChildItem -Path <dir> -File -Recurse | Select-String -Pattern ... | Select-Object -First 40` (never `Select-String -Path 'dir/**/*'`). Exclude bulk data/fixture files when grepping UI copy so output never truncates.
@@ -23,9 +23,10 @@ Reference for `rev-task-<N>`, `rerev-task-<N>-r<R>`, `final-reviewer`, `final-re
 ## 3. Scoped Re-Review Contract (Fix Rounds 1–2 & Final Wave 1 Resume)
 
 When resumed via `@mention` for a scoped re-review:
-1. Read the new `FIX_BASE..HEAD` diff package **first** (in parallel chunks if >800 lines) and use targeted `StartLine`/`EndLine` disk reads only if a hunk lacks context (never re-read unchanged files or full files covered by the diff).
-2. Verdict every open finding `ADDRESSED` or `NOT ADDRESSED` with `file:line` evidence verified against the new diff/disk (never pre-fix memory).
-3. Flag new `Critical`/`Important` regressions introduced in `FIX_BASE..HEAD` only; list untouched-code issues as non-blocking `Out-of-Scope Observations`.
+1. When woken by `[board] the latest message is #<H>`, call `read_board(since: H - 1)` so you fetch **only** the coordinator's scoped re-review `@mention` (skipping intermediate board posts).
+2. Read the new `FIX_BASE..HEAD` diff package **first** (in parallel `StartLine`/`EndLine` chunks if `> 800 lines` or `> 44 KB`) and use targeted `<= 80`-line `StartLine`/`EndLine` disk reads only if a hunk lacks context (never re-read unchanged files or full files covered by the diff).
+3. Verdict every open finding `ADDRESSED` or `NOT ADDRESSED` with `file:line` evidence verified against the new diff/disk (never pre-fix memory).
+4. Flag new `Critical`/`Important` regressions introduced in `FIX_BASE..HEAD` only; list untouched-code issues as non-blocking `Out-of-Scope Observations`.
 
 ## 4. Required Output Formats & Clean Parking
 

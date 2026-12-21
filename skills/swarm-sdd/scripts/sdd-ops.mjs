@@ -955,6 +955,8 @@ function cmdSetup(planArg, cwd) {
   const conventionsExists = existsSync(join(workspace, 'project-conventions.md'));
 
   const planText = readFileSync(planAbs, 'utf8');
+  const planLines = countExactLines(planText);
+  const planBytes = Buffer.byteLength(planText, 'utf8');
   const parsed = parsePlan(planText);
   const fileLines = extractPlanFileLines(parsed.rawLines, repoRoot);
 
@@ -978,7 +980,8 @@ function cmdSetup(planArg, cwd) {
 
     const outPath = join(workspace, `task-${tid}-brief.md`);
     writeAtomic(outPath, result.content);
-    briefLines.push(`BRIEF_${tid}=${toPosixPath(outPath)} (${result.lines} lines)`);
+    const briefBytes = Buffer.byteLength(result.content, 'utf8');
+    briefLines.push(`BRIEF_${tid}=${toPosixPath(outPath)} (${result.lines} lines, ${briefBytes} bytes)`);
 
     if (result.closingHeading) {
       closingHeading = result.closingHeading;
@@ -994,6 +997,8 @@ function cmdSetup(planArg, cwd) {
     `DIRTY_COUNT=${dirtyCount}`,
     `IS_WORKTREE=${isWorktree}`,
     `CONFIG_FILES=${configFiles.join(',')}`,
+    `PLAN_LINES=${planLines}`,
+    `PLAN_BYTES=${planBytes}`,
     `FILE_LINES=${fileLines.join(',')}`,
     `PROGRESS_EXISTS=${progressExists}`,
     `CONVENTIONS_EXISTS=${conventionsExists}`,
