@@ -6,9 +6,11 @@ description: >-
   strictly pinned worker models: Gemini Helium (High) for initial task
   implementers, fix rounds 1–2, and final-fixer (with coordinator-authored
   project conventions and first-pass guardrails), Gemini 4 Neon (High) for all
-  reviewers and escalated implementers/fixers (reasoning BLOCKED, task fix
-  rounds 3–5, and final-fix wave 2), and Gemini Helium (Low, or Gemini Helium)
-  for the stall monitor.
+  reviewers (resuming live reviewers for rounds 1–2 and Wave 1 scoped
+  re-reviews, resetting to fresh cold-start reviewers on rounds 3–5 and Wave 2)
+  and escalated implementers/fixers (reasoning BLOCKED, task fix rounds 3–5,
+  and final-fix wave 2), and Gemini Helium (Low, or Gemini Helium) for the
+  stall monitor.
 disable-model-invocation: true
 ---
 
@@ -53,15 +55,16 @@ If `$ARGUMENTS` is provided, treat any file path as the target implementation pl
 | Final-review fixer (Wave 1 initial pass) | `final-fixer` | **Gemini Helium (High if available, else Gemini Helium)** |
 | Final-review fixer (Wave 1 `BLOCKED` escalation) | `final-fixer-esc` | **Gemini 4 Neon (High)** |
 | Final-review fixer (Wave 2 escalation, hard cap = 2 waves) | `final-fixer-w2` | **Gemini 4 Neon (High)** |
-| Task reviewer | `rev-task-<N>` | **Gemini 4 Neon (High)** |
-| Task scoped re-reviewer (fix rounds) | `rerev-task-<N>-r<R>` | **Gemini 4 Neon (High)** |
-| Final whole-branch reviewer | `final-reviewer` | **Gemini 4 Neon (High)** |
-| Final-review scoped re-reviewer (Waves 1–2) | `final-rereviewer`, `final-rereviewer-w2` | **Gemini 4 Neon (High)** |
+| Task reviewer (initial & scoped re-review rounds 1–2 resume) | `rev-task-<N>` | **Gemini 4 Neon (High)** |
+| Task scoped re-reviewer (fresh replacement, fix rounds 3–5 or rounds 1–2 fallback) | `rerev-task-<N>-r<R>` | **Gemini 4 Neon (High)** |
+| Final whole-branch reviewer (initial & Wave 1 scoped re-review resume) | `final-reviewer` | **Gemini 4 Neon (High)** |
+| Final-review scoped re-reviewer (Wave 2 fresh, or Wave 1 fallback) | `final-rereviewer-w2` (fallback: `final-rereviewer`) | **Gemini 4 Neon (High)** |
 
 - **Non-negotiable rules:**
   - Always pass `model` and `workspace: "inherit"` explicitly on every `swarm` `action: "add"` (never `share`/`branch`, which isolate commits and delete on `kill`).
   - If effort-tier variants are not listed separately by `swarm` `action: "models"`, map **Gemini Helium (Low)** / **Gemini Helium (High)** → **Gemini Helium** and **Gemini 4 Neon (High)** → **Gemini 4 Neon** while still passing `model` explicitly.
   - Never use SDD's complexity-based model tiers. Never downgrade implementers or `final-fixer` below **Gemini Helium (High)** (fallback **Gemini Helium** — never `Medium` or `Low`), and never downgrade reviewers or escalated implementers/fixers (`impl-task-<N>-esc`, `impl-task-<N>-r<R>`, `final-fixer-esc`, `final-fixer-w2`) below **Gemini 4 Neon (High)** (fallback **Gemini 4 Neon**).
+  - **Strict isolation (no cross-task or cross-model forks):** Never `fork: "coordinator"`, never fork across different models, and never reuse or fork task workers across different tasks.
 
 ## Project Conventions Card & First-Pass Quality Guardrails
 
@@ -74,7 +77,7 @@ If `$ARGUMENTS` is provided, treat any file path as the target implementation pl
 
 ## Swarm Worker Lifecycle & Guardrails
 
-- **Per-task fresh spawns:** Spawn a brand-new `impl-task-<N>` (**Gemini Helium (High)**, fallback **Gemini Helium**) and brand-new `rev-task-<N>` (**Gemini 4 Neon (High)**) per task; never reuse task workers across tasks (only `monitor` persists across tasks).
+- **Per-task fresh spawns:** Spawn a brand-new `impl-task-<N>` (**Gemini Helium (High)**, fallback **Gemini Helium**) and brand-new `rev-task-<N>` (**Gemini 4 Neon (High)**) per task; never reuse task workers across *different* tasks (keep `rev-task-<N>` alive in `waiting` while the task's fix rounds 1–2 may need it; only `monitor` persists across tasks).
 - **`NEEDS_CONTEXT` / `BLOCKED` handling:**
   - **`NEEDS_CONTEXT` / context-only `BLOCKED`:** Supply the missing context and resume the *active* implementer/fixer (`@impl-task-<N>`, `@impl-task-<N>-esc`, active `@impl-task-<N>-r<R>`, `@final-fixer`, `@final-fixer-esc`, or `@final-fixer-w2`) — never downgrade back to Helium.
   - **Reasoning/complexity `BLOCKED` from Helium `impl-task-<N>` (initial pass or fix rounds 1–2):** Kill `impl-task-<N>`, ledger the escalation ruling, and spawn a fresh `impl-task-<N>-esc` (**Gemini 4 Neon (High)**) passing the brief path, `<workspace>/project-conventions.md`, `<refs>/implementer-guardrails.md`, report path, blocker summary, and — if during fix rounds 1–2 — `<workspace>/task-<N>-fix-r<R>.md` by file path.
@@ -83,10 +86,11 @@ If `$ARGUMENTS` is provided, treat any file path as the target implementation pl
 - **Fix-loop rounds 1–2 (file-based handoff):** Write open findings to `<workspace>/task-<N>-fix-r<R>.md` and resume the active implementer (`@impl-task-<N>`, or `@impl-task-<N>-esc` if already escalated to Neon High — never downgrade) with a short board `@mention` referencing that file path (never paste full findings onto the public board).
 - **Fix-loop rounds 3–5:** Write open findings to `<workspace>/task-<N>-fix-r<R>.md`, kill the stuck implementer (`impl-task-<N>`, `impl-task-<N>-esc`, or prior `impl-task-<N>-r<R-1>`), and spawn a fresh `impl-task-<N>-r<R>` (**Gemini 4 Neon (High)**) passing the brief path, `<workspace>/project-conventions.md`, `<refs>/implementer-guardrails.md`, report path, `<workspace>/task-<N>-fix-r<R>.md`, and SDD's fresh-replacement handoff framing.
 - **Re-reviews & final review wave (hard cap: 2 waves, overriding SDD's 1-wave rule):**
-  - Spawn a fresh `rerev-task-<N>-r<R>` (**Gemini 4 Neon (High)**) for every fix-loop re-review.
-  - Spawn `final-reviewer` (**Gemini 4 Neon (High)**) for whole-branch review (passing `<workspace>/project-conventions.md`).
-  - **Wave 1:** If findings require fixes, write open findings to `<workspace>/final-fix-w1.md`, spawn `final-fixer` (**Gemini Helium (High)**, fallback **Gemini Helium**) with `<workspace>/final-fix-w1.md`, `<workspace>/project-conventions.md`, and `<refs>/implementer-guardrails.md` (escalating to `final-fixer-esc` on Neon High only if `final-fixer` hits reasoning `BLOCKED`), then verify with `final-rereviewer` (**Gemini 4 Neon (High)**).
-  - **Wave 2 (final wave):** If `final-rereviewer` still reports unresolved Critical/Important findings, kill Wave 1's fixer (`final-fixer` or `final-fixer-esc`) and `final-rereviewer`, write remaining open findings to `<workspace>/final-fix-w2.md`, spawn fresh `final-fixer-w2` (**Gemini 4 Neon (High)**), and verify with fresh `final-rereviewer-w2` (**Gemini 4 Neon (High)**).
+  - **Task fix rounds 1–2 scoped re-review (resume `@rev-task-<N>`):** Keep `rev-task-<N>` alive in `waiting` and resume `@rev-task-<N>` via a concise board `@mention` referencing file paths only — the new scoped fix-round review package (`FIX_BASE..HEAD`), updated `<workspace>/task-<N>-report.md`, and `<workspace>/task-<N>-fix-r<R>.md` — instructing it to follow SDD's `re-review-prompt.md` scoped re-review contract and verify modified lines against the new diff and files on disk (never relying on pre-fix file contents from earlier turns). If `@rev-task-<N>` is unavailable or unresponsive, kill it (if listed) and fall back to spawning a fresh `rerev-task-<N>-r<R>` (**Gemini 4 Neon (High)**).
+  - **Task fix rounds 3–5 scoped re-review (fresh cold-start):** Kill `rev-task-<N>` (on round 3) or prior `rerev-task-<N>-r<R-1>` (on rounds 4–5) and spawn a fresh cold-start `rerev-task-<N>-r<R>` (**Gemini 4 Neon (High)**) alongside the escalated fresh `impl-task-<N>-r<R>`.
+  - **Final whole-branch review:** Spawn fresh `final-reviewer` (**Gemini 4 Neon (High)**, passing `<workspace>/project-conventions.md`) and keep it alive in `waiting` if findings trigger Wave 1.
+  - **Wave 1:** If findings require fixes, write open findings to `<workspace>/final-fix-w1.md`, spawn `final-fixer` (**Gemini Helium (High)**, fallback **Gemini Helium**) with `<workspace>/final-fix-w1.md`, `<workspace>/project-conventions.md`, and `<refs>/implementer-guardrails.md` (escalating to `final-fixer-esc` on Neon High only if `final-fixer` hits reasoning `BLOCKED`). Once Wave 1 fixes complete, resume `@final-reviewer` via a concise board `@mention` referencing file paths only — the Wave 1 scoped review package (`FIX_BASE..HEAD`), `<workspace>/final-fix-w1.md`, and the Wave 1 fix report — following SDD's `re-review-prompt.md` scoped re-review contract and verifying modified lines against the new diff and files on disk (never relying on pre-fix file contents). If `@final-reviewer` is unavailable or unresponsive, kill it (if listed) and fall back to fresh `final-rereviewer` (**Gemini 4 Neon (High)**).
+  - **Wave 2 (final wave):** If Wave 1 re-review still reports unresolved Critical/Important findings, kill Wave 1's fixer (`final-fixer` or `final-fixer-esc`) and kill `final-reviewer` (or fallback `final-rereviewer`), write remaining open findings to `<workspace>/final-fix-w2.md`, spawn fresh `final-fixer-w2` (**Gemini 4 Neon (High)**), and verify with fresh cold-start `final-rereviewer-w2` (**Gemini 4 Neon (High)**).
   - **Cap exit:** If Critical/Important findings still remain after `final-rereviewer-w2`, stop dispatching (no Wave 3), adjudicate/ledger rulings per SDD's breaker, kill all remaining workers, and surface residual load-bearing findings to the user when running `superpowers:finishing-a-development-branch`.
 - **Worker cleanup:** After appending `Task <N>: complete (...)` to the SDD ledger, kill **every** worker created for Task `<N>` (`impl-task-<N>`, `impl-task-<N>-esc`, any `impl-task-<N>-r<R>`, `rev-task-<N>`, any `rerev-task-<N>-r<R>`) — keep `monitor` alive across tasks. Kill `monitor` together with `final-reviewer`, `final-fixer`, `final-fixer-esc`, `final-fixer-w2`, `final-rereviewer`, and `final-rereviewer-w2` (whichever were spawned) once final review completes and before `superpowers:finishing-a-development-branch`.
 - **No worker-spawned helpers (mandatory in every brief):** Every `swarm` `action: "add"` brief MUST include: *"Do NOT call `swarm` (`add`) or `invoke_subagent` to spawn helpers or reviewers. Review is dispatched solely by the coordinator."*
