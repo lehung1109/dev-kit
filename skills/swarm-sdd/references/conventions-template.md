@@ -14,6 +14,7 @@ Keep the generated file compact (**~30–50 lines**) and grounded strictly in li
 - **Layout & naming:** <directory structure, file/symbol naming>
 - **Imports & boundaries:** <canonical import style, no pass-through barrels, alias conventions>
 - **Error handling & styling:** <error patterns, CSS/UI conventions, .editorconfig/formatter/linter rules>
+- **Available CLI / runtime tools:** <Python venv path & installed media/utility packages, Node/package manager, `ffmpeg`/system CLIs; note any common missing packages like `PIL` so workers avoid failed probes>
 - **Test patterns:** <test runner, file naming, mocking/fixture conventions>
 
 ## Per-Task Fast Gates (run by every task implementer before DONE)

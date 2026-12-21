@@ -158,7 +158,9 @@ test('review-package resolves HEAD, validates range, and cleanup removes only ow
     assert.equal(Number(pkgKv.LINES), diffBody.trimEnd().split('\n').length);
     assert.ok(diffBody.includes('## Commits'));
     assert.ok(diffBody.includes('feat: update readme'));
-    assert.ok(diffBody.includes('+Updated.'));
+    assert.ok(diffBody.includes('2|+Updated.'));
+    assert.ok(pkgKv.DIFF_CHUNKS.length > 0);
+    assert.match(pkgKv.COMMIT_LIST, /^[0-9a-f]+ feat: update readme$/);
 
     // Cleanup removes Alpha workspace without touching Beta workspace.
     const cleanRes = runOps(['cleanup', 'docs/alpha/plan.md'], repo);
@@ -249,6 +251,175 @@ test('setup detects CONFIG_FILES, IS_WORKTREE, and exact FILE_LINES including bl
   } finally {
     spawnSync('git', ['worktree', 'remove', '--force', wtDir], { cwd: repo });
     rmSync(wtDir, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('setup skips binary files in FILE_LINES, lists DIRTY_FILES, computes UTF-8 byte-safe chunks, and indexes linked spec sections', () => {
+  const repo = initTempRepo();
+
+  try {
+    mkdirSync(join(repo, 'docs', 'specs'), { recursive: true });
+    mkdirSync(join(repo, 'docs', 'plans'), { recursive: true });
+    mkdirSync(join(repo, 'assets'), { recursive: true });
+
+    // Binary PNG with embedded newlines and NUL bytes must be excluded from FILE_LINES.
+    writeFileSync(join(repo, 'assets', 'thumb.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x0a, 0x0a]));
+
+    const specLines = [
+      '# Feature Design Spec',
+      '',
+      '## 1. Overview',
+      'Overview text.',
+      '',
+      '## 2. Geometry & Palette',
+      'Exact tokens here.',
+      '### 2.1 Colors',
+      'Sunlit travertine.',
+      '',
+      '## 3. Verification',
+      'Verify everything.',
+      '',
+    ];
+    writeFileSync(join(repo, 'docs', 'specs', '2026-12-21-feature-design.md'), specLines.join('\n'), 'utf8');
+
+    // Create a multi-byte Vietnamese UTF-8 plan > 45 KB (< 800 lines) so PLAN_CHUNKS must split by bytes, not just 800 lines.
+    const denseUtf8Line = 'Nội dung kế hoạch chi tiết bằng tiếng Việt có dấu để kiểm tra giới hạn byte UTF-8. ';
+    const planBody = [
+      '# Plan',
+      '',
+      '- **Design Spec:** `docs/specs/2026-12-21-feature-design.md`',
+      '- **Asset:** `assets/thumb.png`',
+      '',
+      '### Task 1: Heavy UTF-8 task',
+      ...Array.from({ length: 420 }, (_, i) => `- Dòng ${i + 1}: ${denseUtf8Line}`),
+      '',
+    ].join('\n');
+    const planPath = join(repo, 'docs', 'plans', '2026-12-21-utf8.md');
+    writeFileSync(planPath, planBody, 'utf8');
+    execFileSync('git', ['add', 'docs/plans/2026-12-21-utf8.md'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'docs: add plan'], { cwd: repo });
+    // Leave a local edit on the tracked plan file (alongside untracked assets/ and docs/specs/) to test DIRTY_FILES.
+    const updatedPlan = `${planBody}<!-- local edit -->\n`;
+    writeFileSync(planPath, updatedPlan, 'utf8');
+
+    const res = runOps(['setup', 'docs/plans/2026-12-21-utf8.md'], repo);
+    assert.equal(res.status, 0, res.stderr);
+    const kv = parseKv(res.stdout);
+
+    // Binary file excluded from FILE_LINES; spec file included.
+    assert.ok(!kv.FILE_LINES.includes('thumb.png'), `Expected binary file excluded, got: ${kv.FILE_LINES}`);
+    assert.ok(kv.FILE_LINES.includes('docs/specs/2026-12-21-feature-design.md:12'));
+
+    // DIRTY_FILES lists modified tracked plan and untracked paths when DIRTY_COUNT > 0.
+    assert.ok(Number(kv.DIRTY_COUNT) >= 2);
+    assert.ok(kv.DIRTY_FILES.includes('docs/plans/2026-12-21-utf8.md'));
+
+    // PLAN_CHUNKS splits into multiple byte-safe chunks (< 40960 bytes each).
+    const chunks = kv.PLAN_CHUNKS.split(',');
+    assert.ok(chunks.length >= 2, `Expected >=2 byte-safe chunks, got: ${kv.PLAN_CHUNKS}`);
+    const planAllLines = updatedPlan.trimEnd().split('\n');
+    let prevEnd = 0;
+
+    for (const chunk of chunks) {
+      const [s, e] = chunk.split('-').map(Number);
+      assert.equal(s, prevEnd + 1);
+      assert.ok(e >= s);
+      const sliceBytes = Buffer.byteLength(planAllLines.slice(s - 1, e).join('\n') + '\n', 'utf8');
+      assert.ok(sliceBytes <= 40960, `Chunk ${chunk} exceeded 40960 bytes: ${sliceBytes}`);
+      prevEnd = e;
+    }
+
+    assert.equal(prevEnd, Number(kv.PLAN_LINES));
+    assert.ok(kv.BRIEF_1_CHUNKS && kv.BRIEF_1_CHUNKS.split(',').length >= 2);
+
+    // Linked spec metadata and section line ranges.
+    assert.equal(kv.SPEC_PATH, 'docs/specs/2026-12-21-feature-design.md');
+    assert.equal(kv.SPEC_LINES, '12');
+    assert.ok(Number(kv.SPEC_BYTES) > 100);
+    assert.equal(kv.SPEC_CHUNKS, '1-12');
+    assert.equal(
+      kv.SPEC_SECTIONS,
+      '1. Overview:3-5|2. Geometry & Palette:6-10|2.1 Colors:8-10|3. Verification:11-12',
+    );
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('review-package supports --allow-empty and annotates multi-hunk diffs with exact target line numbers and UTF-8 DIFF_CHUNKS', () => {
+  const repo = initTempRepo();
+
+  try {
+    mkdirSync(join(repo, 'docs'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'plan.md'), '# Plan\n\n### Task 1: Work\nDo work.\n', 'utf8');
+    const setupKv = parseKv(runOps(['setup', 'docs/plan.md'], repo).stdout);
+    const baseSha = setupKv.HEAD;
+
+    // --allow-empty returns exit 0 with COMMITS=0 and DIFF_PATH=NONE instead of failing.
+    const emptyAllowed = runOps(['review-package', '--allow-empty', 'docs/plan.md', baseSha, 'HEAD'], repo);
+    assert.equal(emptyAllowed.status, 0, emptyAllowed.stderr);
+    const emptyKv = parseKv(emptyAllowed.stdout);
+    assert.equal(emptyKv.COMMITS, '0');
+    assert.equal(emptyKv.DIFF_PATH, 'NONE');
+    assert.equal(emptyKv.HEAD, baseSha);
+
+    // Add a multi-line file with Vietnamese UTF-8 > 45 KB to verify exact line numbering and DIFF_CHUNKS.
+    const utf8Filler = 'Kiểm thử nội dung UTF-8 dài để đảm bảo chunking theo byte luôn an toàn tuyệt đối.';
+    const sourceLines = [
+      'line-1',
+      'line-2-old',
+      'line-3',
+      ...Array.from({ length: 420 }, (_, i) => `row-${i + 4}: ${utf8Filler}`),
+    ];
+    writeFileSync(join(repo, 'data.txt'), sourceLines.join('\n') + '\n', 'utf8');
+    execFileSync('git', ['add', 'data.txt'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'feat: add data'], { cwd: repo });
+
+    sourceLines[1] = 'line-2-new';
+    writeFileSync(join(repo, 'data.txt'), sourceLines.join('\n') + '\n', 'utf8');
+    execFileSync('git', ['add', 'data.txt'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'fix: update line 2'], { cwd: repo });
+
+    const pkgRes = runOps(['review-package', 'docs/plan.md', baseSha, 'HEAD'], repo);
+    assert.equal(pkgRes.status, 0, pkgRes.stderr);
+    const pkgKv = parseKv(pkgRes.stdout);
+
+    assert.equal(pkgKv.COMMITS, '2');
+    assert.ok(pkgKv.COMMIT_LIST.includes('fix: update line 2'));
+    assert.ok(pkgKv.COMMIT_LIST.includes('feat: add data'));
+
+    const diffBody = readFileSync(pkgKv.DIFF_PATH, 'utf8');
+    assert.ok(diffBody.includes('1|+line-1'));
+    assert.ok(diffBody.includes('2|+line-2-new'));
+    assert.ok(diffBody.includes('423|+row-423:'));
+
+    const diffChunks = pkgKv.DIFF_CHUNKS.split(',');
+    assert.ok(diffChunks.length >= 2, `Expected >=2 diff chunks, got: ${pkgKv.DIFF_CHUNKS}`);
+    const diffLines = diffBody.trimEnd().split('\n');
+    let prevEnd = 0;
+
+    for (const chunk of diffChunks) {
+      const [s, e] = chunk.split('-').map(Number);
+      assert.equal(s, prevEnd + 1);
+      const sliceBytes = Buffer.byteLength(diffLines.slice(s - 1, e).join('\n') + '\n', 'utf8');
+      assert.ok(sliceBytes <= 40960, `Diff chunk ${chunk} exceeded 40960 bytes: ${sliceBytes}`);
+      prevEnd = e;
+    }
+
+    assert.equal(prevEnd, Number(pkgKv.LINES));
+
+    // Also verify modification hunk preserves context, removed (-|-), and added (N|+) markers.
+    const prevCommit = execFileSync('git', ['rev-parse', 'HEAD~1'], { cwd: repo, encoding: 'utf8' }).trim();
+    const modRes = runOps(['review-package', 'docs/plan.md', prevCommit, 'HEAD'], repo);
+    assert.equal(modRes.status, 0, modRes.stderr);
+    const modKv = parseKv(modRes.stdout);
+    const modBody = readFileSync(modKv.DIFF_PATH, 'utf8');
+    assert.ok(modBody.includes('1| line-1'));
+    assert.ok(modBody.includes('-|-line-2-old'));
+    assert.ok(modBody.includes('2|+line-2-new'));
+    assert.ok(modBody.includes('3| line-3'));
+  } finally {
     rmSync(repo, { recursive: true, force: true });
   }
 });

@@ -20,7 +20,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 
 function fail(message, code = 2) {
   process.stderr.write(`${message}\n`);
@@ -201,6 +201,437 @@ function stripTrailingLineRange(token) {
   return hasDigit ? token.slice(0, colonIdx) : token;
 }
 
+const BINARY_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.ico',
+  '.avif',
+  '.heic',
+  '.heif',
+  '.mp4',
+  '.mov',
+  '.webm',
+  '.mkv',
+  '.avi',
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.aac',
+  '.ogg',
+  '.flac',
+  '.pdf',
+  '.zip',
+  '.tar',
+  '.gz',
+  '.7z',
+  '.woff',
+  '.woff2',
+  '.ttf',
+  '.otf',
+  '.eot',
+  '.exe',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.wasm',
+  '.sqlite',
+  '.db',
+  '.psd',
+  '.ai',
+]);
+
+const DEFAULT_CHUNK_MAX_LINES = 800;
+const DEFAULT_CHUNK_MAX_BYTES = 40960;
+
+function readUtf8TextIfNotBinary(filePath) {
+  if (BINARY_EXTENSIONS.has(extname(filePath).toLowerCase())) {
+    return null;
+  }
+
+  const buf = readFileSync(filePath);
+  const probeLen = Math.min(buf.length, 4096);
+
+  for (let i = 0; i < probeLen; i += 1) {
+    if (buf[i] === 0) {
+      return null;
+    }
+  }
+
+  return buf.toString('utf8');
+}
+
+function computeSafeChunkRanges(text, maxLines = DEFAULT_CHUNK_MAX_LINES, maxBytes = DEFAULT_CHUNK_MAX_BYTES) {
+  if (text.length === 0) {
+    return '';
+  }
+
+  const lines = text.split('\n');
+
+  if (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+
+  if (lines.length === 0) {
+    return '';
+  }
+
+  const ranges = [];
+  let chunkStart = 1;
+  let chunkLines = 0;
+  let chunkBytes = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineBytes = Buffer.byteLength(lines[i], 'utf8') + 1;
+
+    if (chunkLines > 0 && (chunkLines + 1 > maxLines || chunkBytes + lineBytes > maxBytes)) {
+      ranges.push(`${chunkStart}-${i}`);
+      chunkStart = i + 1;
+      chunkLines = 0;
+      chunkBytes = 0;
+    }
+
+    chunkLines += 1;
+    chunkBytes += lineBytes;
+  }
+
+  ranges.push(`${chunkStart}-${lines.length}`);
+  return ranges.join(',');
+}
+
+function parseDirtyPaths(statusOut, limit = 10) {
+  const paths = [];
+
+  for (const rawLine of statusOut.split(/\r?\n/)) {
+    if (rawLine.length <= 3) {
+      continue;
+    }
+
+    let entry = rawLine.slice(3).trim();
+    const renameArrow = entry.indexOf(' -> ');
+
+    if (renameArrow !== -1) {
+      entry = entry.slice(renameArrow + 4).trim();
+    }
+
+    if (entry.startsWith('"') && entry.endsWith('"') && entry.length >= 2) {
+      entry = entry.slice(1, -1);
+    }
+
+    if (entry.length > 0) {
+      paths.push(toPosixPath(entry));
+    }
+
+    if (paths.length >= limit) {
+      break;
+    }
+  }
+
+  return paths;
+}
+
+function resolveCandidateRepoFile(rawToken, repoRoot, posixRoot, rootPrefix) {
+  const token = rawToken.trim();
+
+  if (
+    token.length === 0 ||
+    token.length > 260 ||
+    token.includes(' ') ||
+    token.includes('://') ||
+    token.includes('*') ||
+    token.startsWith('-') ||
+    token.startsWith('/') ||
+    token.includes('..')
+  ) {
+    return null;
+  }
+
+  const hashIdx = token.indexOf('#');
+  const withoutAnchor = hashIdx > 0 ? token.slice(0, hashIdx) : token;
+  const stripped = stripTrailingLineRange(withoutAnchor.replaceAll('\\', '/'));
+  const cleaned = stripped.startsWith('./') ? stripped.slice(2) : stripped;
+
+  if (!cleaned.includes('/') && !cleaned.includes('.')) {
+    return null;
+  }
+
+  const candidateAbs = resolve(repoRoot, cleaned);
+
+  if (!existsSync(candidateAbs)) {
+    return null;
+  }
+
+  let st;
+
+  try {
+    st = statSync(candidateAbs);
+  } catch {
+    return null;
+  }
+
+  if (!st.isFile() || st.size > 2 * 1024 * 1024) {
+    return null;
+  }
+
+  const realPosix = toPosixPath(realpathSync(candidateAbs));
+  const realCompare = process.platform === 'win32' ? realPosix.toLowerCase() : realPosix;
+
+  if (!realCompare.startsWith(rootPrefix)) {
+    return null;
+  }
+
+  return {
+    absPath: candidateAbs,
+    relPosix: realPosix.slice(posixRoot.length + 1),
+  };
+}
+
+function collectLinePathTokens(line) {
+  const tokens = [];
+  let cursor = 0;
+
+  while (cursor < line.length) {
+    const open = line.indexOf('`', cursor);
+
+    if (open === -1) {
+      break;
+    }
+
+    const close = line.indexOf('`', open + 1);
+
+    if (close === -1) {
+      break;
+    }
+
+    tokens.push(line.slice(open + 1, close).trim());
+    cursor = close + 1;
+  }
+
+  cursor = 0;
+
+  while (cursor < line.length) {
+    const open = line.indexOf('](', cursor);
+
+    if (open === -1) {
+      break;
+    }
+
+    const close = line.indexOf(')', open + 2);
+
+    if (close === -1) {
+      break;
+    }
+
+    tokens.push(line.slice(open + 2, close).trim());
+    cursor = close + 1;
+  }
+
+  return tokens;
+}
+
+function extractSpecSections(specText, specLines) {
+  const rawLines = specText.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+  const fence = { in: false, ch: '', len: 0, line: 0, hidden: false };
+  const headings = [];
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const lineNo = idx + 1;
+    const line = rawLines[idx];
+    stepCodeFence(line, fence, lineNo);
+
+    if (fence.in) {
+      continue;
+    }
+
+    const heading = parseHeading(line);
+
+    if (heading && (heading.level === 2 || heading.level === 3)) {
+      headings.push({ level: heading.level, title: heading.text.trim(), startLine: lineNo });
+    }
+  }
+
+  const selected = headings.length > 30 ? headings.filter((h) => h.level === 2) : headings;
+  const entries = [];
+
+  for (let i = 0; i < selected.length && entries.length < 30; i += 1) {
+    const curr = selected[i];
+    let endLine = specLines;
+
+    for (let j = i + 1; j < selected.length; j += 1) {
+      if (selected[j].level <= curr.level) {
+        endLine = selected[j].startLine - 1;
+        break;
+      }
+    }
+
+    const cleanTitle = curr.title.replaceAll('|', '/').trim();
+    const label = cleanTitle.length > 48 ? `${cleanTitle.slice(0, 45)}...` : cleanTitle;
+    entries.push(`${label}:${curr.startLine}-${endLine}`);
+  }
+
+  return entries.join('|');
+}
+
+function extractLinkedSpecMetadata(rawLines, repoRoot, planId) {
+  const fence = { in: false, ch: '', len: 0, line: 0, hidden: false };
+  const posixRoot = toPosixPath(repoRoot).replace(/\/+$/, '');
+  const rootPrefix = process.platform === 'win32' ? `${posixRoot.toLowerCase()}/` : `${posixRoot}/`;
+  const planCompare = process.platform === 'win32' ? planId.toLowerCase() : planId;
+  const seen = new Set();
+  let preferred = null;
+  let fallback = null;
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const line = rawLines[idx];
+    stepCodeFence(line, fence, idx + 1);
+
+    if (fence.in) {
+      continue;
+    }
+
+    if (parseTaskHeadingId(line) !== '') {
+      break;
+    }
+
+    for (const token of collectLinePathTokens(line)) {
+      const resolved = resolveCandidateRepoFile(token, repoRoot, posixRoot, rootPrefix);
+
+      if (!resolved || !resolved.relPosix.toLowerCase().endsWith('.md')) {
+        continue;
+      }
+
+      const relCompare = process.platform === 'win32' ? resolved.relPosix.toLowerCase() : resolved.relPosix;
+
+      if (relCompare === planCompare || seen.has(relCompare)) {
+        continue;
+      }
+
+      seen.add(relCompare);
+      const lower = resolved.relPosix.toLowerCase();
+
+      if (lower.includes('spec') || lower.includes('design')) {
+        preferred = resolved;
+        break;
+      }
+
+      if (!fallback) {
+        fallback = resolved;
+      }
+    }
+
+    if (preferred) {
+      break;
+    }
+  }
+
+  const chosen = preferred || fallback;
+
+  if (!chosen) {
+    return null;
+  }
+
+  const specText = readUtf8TextIfNotBinary(chosen.absPath);
+
+  if (specText === null) {
+    return null;
+  }
+
+  const specLines = countExactLines(specText);
+  const specBytes = Buffer.byteLength(specText, 'utf8');
+  const specChunks = computeSafeChunkRanges(specText);
+  const specSections = extractSpecSections(specText, specLines);
+
+  return {
+    specPath: chosen.relPosix,
+    specLines,
+    specBytes,
+    specChunks,
+    specSections,
+  };
+}
+
+function parseHunkNewStart(hunkHeader) {
+  const plusIdx = hunkHeader.indexOf(' +');
+
+  if (plusIdx === -1) {
+    return -1;
+  }
+
+  let idx = plusIdx + 2;
+  let end = idx;
+
+  while (end < hunkHeader.length && isAsciiDigit(hunkHeader.charCodeAt(end))) {
+    end += 1;
+  }
+
+  if (end === idx) {
+    return -1;
+  }
+
+  return Number(hunkHeader.slice(idx, end));
+}
+
+function annotateDiffWithLineNumbers(diffOut) {
+  if (diffOut.length === 0) {
+    return '';
+  }
+
+  const lines = diffOut.split('\n');
+  const out = [];
+  let inHunk = false;
+  let newLine = 0;
+
+  for (const rawLine of lines) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+
+    if (line.startsWith('diff --git ') || line.startsWith('Binary files ')) {
+      inHunk = false;
+      out.push(line);
+      continue;
+    }
+
+    if (line.startsWith('@@ ')) {
+      newLine = parseHunkNewStart(line);
+      inHunk = newLine >= 0;
+      out.push(line);
+      continue;
+    }
+
+    if (inHunk) {
+      if (line.startsWith('+') && !line.startsWith('+++ ')) {
+        out.push(`${newLine}|${line}`);
+        newLine += 1;
+        continue;
+      }
+
+      if (line.startsWith('-') && !line.startsWith('--- ')) {
+        out.push(`-|${line}`);
+        continue;
+      }
+
+      if (line.startsWith(' ')) {
+        out.push(`${newLine}|${line}`);
+        newLine += 1;
+        continue;
+      }
+
+      if (line.startsWith('\\')) {
+        out.push(line);
+        continue;
+      }
+
+      inHunk = false;
+    }
+
+    out.push(line);
+  }
+
+  return out.join('\n');
+}
+
 function extractPlanFileLines(rawLines, repoRoot) {
   const fence = { in: false, ch: '', len: 0, line: 0, hidden: false };
   const seen = new Set();
@@ -216,79 +647,28 @@ function extractPlanFileLines(rawLines, repoRoot) {
       continue;
     }
 
-    let cursor = 0;
+    for (const rawToken of collectLinePathTokens(line)) {
+      const resolved = resolveCandidateRepoFile(rawToken, repoRoot, posixRoot, rootPrefix);
 
-    while (cursor < line.length) {
-      const open = line.indexOf('`', cursor);
-
-      if (open === -1) {
-        break;
-      }
-
-      const close = line.indexOf('`', open + 1);
-
-      if (close === -1) {
-        break;
-      }
-
-      const rawToken = line.slice(open + 1, close).trim();
-      cursor = close + 1;
-
-      if (
-        rawToken.length === 0 ||
-        rawToken.length > 260 ||
-        rawToken.includes(' ') ||
-        rawToken.includes('://') ||
-        rawToken.includes('*') ||
-        rawToken.startsWith('-') ||
-        rawToken.startsWith('/') ||
-        rawToken.includes('..')
-      ) {
+      if (!resolved) {
         continue;
       }
 
-      const stripped = stripTrailingLineRange(rawToken.replaceAll('\\', '/'));
-      const cleaned = stripped.startsWith('./') ? stripped.slice(2) : stripped;
-
-      if (!cleaned.includes('/') && !cleaned.includes('.')) {
-        continue;
-      }
-
-      const key = process.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
+      const key = process.platform === 'win32' ? resolved.relPosix.toLowerCase() : resolved.relPosix;
 
       if (seen.has(key)) {
         continue;
       }
 
-      const candidateAbs = resolve(repoRoot, cleaned);
+      const text = readUtf8TextIfNotBinary(resolved.absPath);
 
-      if (!existsSync(candidateAbs)) {
-        continue;
-      }
-
-      let st;
-
-      try {
-        st = statSync(candidateAbs);
-      } catch {
-        continue;
-      }
-
-      if (!st.isFile() || st.size > 2 * 1024 * 1024) {
-        continue;
-      }
-
-      const realPosix = toPosixPath(realpathSync(candidateAbs));
-      const realCompare = process.platform === 'win32' ? realPosix.toLowerCase() : realPosix;
-
-      if (!realCompare.startsWith(rootPrefix)) {
+      if (text === null) {
         continue;
       }
 
       seen.add(key);
-      const relPosix = realPosix.slice(posixRoot.length + 1);
-      const lineCount = countExactLines(readFileSync(candidateAbs, 'utf8'));
-      results.push(`${relPosix}:${lineCount}`);
+      const lineCount = countExactLines(text);
+      results.push(`${resolved.relPosix}:${lineCount}`);
 
       if (results.length >= 60) {
         return results;
@@ -948,6 +1328,7 @@ function cmdSetup(planArg, cwd) {
   const shortHead = runGit(['rev-parse', '--short', 'HEAD'], repoRoot).stdout.trim();
   const statusOut = runGit(['status', '--porcelain'], repoRoot).stdout;
   const dirtyCount = statusOut.split(/\r?\n/).filter((l) => l.length > 0).length;
+  const dirtyFiles = dirtyCount > 0 ? parseDirtyPaths(statusOut, 10) : [];
   const isWorktree = detectIsWorktree(repoRoot);
   const configFiles = detectConfigFiles(repoRoot);
 
@@ -957,8 +1338,11 @@ function cmdSetup(planArg, cwd) {
   const planText = readFileSync(planAbs, 'utf8');
   const planLines = countExactLines(planText);
   const planBytes = Buffer.byteLength(planText, 'utf8');
+  const planChunks = computeSafeChunkRanges(planText);
   const parsed = parsePlan(planText);
+  const planId = computePlanId(planAbs, repoRoot);
   const fileLines = extractPlanFileLines(parsed.rawLines, repoRoot);
+  const linkedSpec = extractLinkedSpecMetadata(parsed.rawLines, repoRoot, planId);
 
   if (parsed.topLevelTaskIds.length === 0) {
     fail(`sdd-ops: no Task headings found in ${planArg}`, 3);
@@ -983,6 +1367,12 @@ function cmdSetup(planArg, cwd) {
     const briefBytes = Buffer.byteLength(result.content, 'utf8');
     briefLines.push(`BRIEF_${tid}=${toPosixPath(outPath)} (${result.lines} lines, ${briefBytes} bytes)`);
 
+    const briefChunks = computeSafeChunkRanges(result.content);
+
+    if (briefChunks.includes(',')) {
+      briefLines.push(`BRIEF_${tid}_CHUNKS=${briefChunks}`);
+    }
+
     if (result.closingHeading) {
       closingHeading = result.closingHeading;
     }
@@ -995,17 +1385,38 @@ function cmdSetup(planArg, cwd) {
     `HEAD=${head}`,
     `SHORT_HEAD=${shortHead}`,
     `DIRTY_COUNT=${dirtyCount}`,
+  ];
+
+  if (dirtyFiles.length > 0) {
+    output.push(`DIRTY_FILES=${dirtyFiles.join(',')}`);
+  }
+
+  output.push(
     `IS_WORKTREE=${isWorktree}`,
     `CONFIG_FILES=${configFiles.join(',')}`,
     `PLAN_LINES=${planLines}`,
     `PLAN_BYTES=${planBytes}`,
+    `PLAN_CHUNKS=${planChunks}`,
+  );
+
+  if (linkedSpec) {
+    output.push(
+      `SPEC_PATH=${linkedSpec.specPath}`,
+      `SPEC_LINES=${linkedSpec.specLines}`,
+      `SPEC_BYTES=${linkedSpec.specBytes}`,
+      `SPEC_CHUNKS=${linkedSpec.specChunks}`,
+      `SPEC_SECTIONS=${linkedSpec.specSections}`,
+    );
+  }
+
+  output.push(
     `FILE_LINES=${fileLines.join(',')}`,
     `PROGRESS_EXISTS=${progressExists}`,
     `CONVENTIONS_EXISTS=${conventionsExists}`,
     `TASKS=${parsed.topLevelTaskIds.join(',')}`,
     `TASK_COUNT=${parsed.topLevelTaskIds.length}`,
     ...briefLines,
-  ];
+  );
 
   if (closingHeading) {
     output.push(`CLOSING_HEADING=${closingHeading}`);
@@ -1052,7 +1463,7 @@ function cmdTaskBrief(planArg, taskId, outArg, cwd) {
   process.stdout.write(`wrote ${toPosixPath(outPath)}: ${result.lines} lines\n`);
 }
 
-function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd) {
+function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd, { allowEmpty = false } = {}) {
   const resolvedHeadRef = headRef || 'HEAD';
   const { workspace, repoRoot } = resolveWorkspace(planArg, cwd);
 
@@ -1078,22 +1489,48 @@ function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd) {
   }
 
   const commitCount = Number(runGit(['rev-list', '--count', `${baseFull}..${headFull}`], repoRoot).stdout.trim());
-
-  if (!Number.isFinite(commitCount) || commitCount <= 0) {
-    fail(`empty commit range: ${baseRef}..${resolvedHeadRef}`, 3);
-  }
-
   const baseShort = runGit(['rev-parse', '--short', baseFull], repoRoot).stdout.trim();
   const headShort = runGit(['rev-parse', '--short', headFull], repoRoot).stdout.trim();
+  const statusOut = runGit(['status', '--porcelain'], repoRoot).stdout;
+  const dirtyCount = statusOut.split(/\r?\n/).filter((l) => l.length > 0).length;
+
+  if (!Number.isFinite(commitCount) || commitCount <= 0) {
+    if (!allowEmpty) {
+      fail(`empty commit range: ${baseRef}..${resolvedHeadRef}`, 3);
+    }
+
+    process.stdout.write(
+      [
+        'DIFF_PATH=NONE',
+        `BASE=${baseFull}`,
+        `HEAD=${headFull}`,
+        `SHORT_BASE=${baseShort}`,
+        `SHORT_HEAD=${headShort}`,
+        'COMMITS=0',
+        'LINES=0',
+        'BYTES=0',
+        'DIFF_CHUNKS=',
+        `DIRTY_COUNT=${dirtyCount}`,
+        'COMMIT_LIST=',
+      ].join('\n') + '\n',
+    );
+    return;
+  }
+
   const outPath = outArg
     ? resolve(cwd, outArg)
     : join(workspace, `review-${baseShort}..${headShort}.diff`);
 
   const logOut = runGit(['log', '--format=medium', `${baseFull}..${headFull}`], repoRoot).stdout;
+  const commitListRaw = runGit(['log', '--format=%h %s', '-n', '10', `${baseFull}..${headFull}`], repoRoot).stdout;
+  const commitList = commitListRaw
+    .split(/\r?\n/)
+    .map((l) => l.trim().replaceAll('|', '/'))
+    .filter((l) => l.length > 0)
+    .join(' | ');
   const statOut = runGit(['diff', '--stat', `${baseFull}..${headFull}`], repoRoot).stdout;
   const diffOut = runGit(['diff', '-U10', `${baseFull}..${headFull}`], repoRoot).stdout;
-  const statusOut = runGit(['status', '--porcelain'], repoRoot).stdout;
-  const dirtyCount = statusOut.split(/\r?\n/).filter((l) => l.length > 0).length;
+  const annotatedDiff = annotateDiffWithLineNumbers(diffOut);
 
   const pkgContent = [
     `# Review package: ${baseFull}..${headFull}`,
@@ -1104,14 +1541,15 @@ function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd) {
     '## Files changed',
     statOut.trimEnd(),
     '',
-    '## Diff',
-    diffOut.trimEnd(),
+    '## Diff (annotated with target-file line numbers: `<line>|+` added, `<line>| ` context, `-|-` removed)',
+    annotatedDiff.trimEnd(),
     '',
   ].join('\n');
 
   writeAtomic(outPath, pkgContent);
   const bytes = Buffer.byteLength(pkgContent, 'utf8');
   const lines = countExactLines(pkgContent);
+  const diffChunks = computeSafeChunkRanges(pkgContent);
 
   process.stdout.write(
     [
@@ -1123,7 +1561,9 @@ function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd) {
       `COMMITS=${commitCount}`,
       `LINES=${lines}`,
       `BYTES=${bytes}`,
+      `DIFF_CHUNKS=${diffChunks}`,
       `DIRTY_COUNT=${dirtyCount}`,
+      `COMMIT_LIST=${commitList}`,
     ].join('\n') + '\n',
   );
 }
@@ -1153,7 +1593,7 @@ function main() {
         '  node sdd-ops.mjs setup [-C DIR] PLAN_FILE',
         '  node sdd-ops.mjs workspace [-C DIR] PLAN_FILE',
         '  node sdd-ops.mjs task-brief [-C DIR] PLAN_FILE TASK_ID [OUTFILE]',
-        '  node sdd-ops.mjs review-package [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
+        '  node sdd-ops.mjs review-package [--allow-empty] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
         '  node sdd-ops.mjs cleanup [-C DIR] PLAN_FILE',
       ].join('\n') + '\n',
     );
@@ -1163,14 +1603,22 @@ function main() {
   const subcommand = argv[0];
   let rest = argv.slice(1);
   let cwd = process.cwd();
+  let allowEmpty = false;
 
-  if (rest[0] === '-C') {
-    if (!rest[1] || !existsSync(rest[1]) || !statSync(rest[1]).isDirectory()) {
-      fail(`bad -C directory: ${rest[1] ?? ''}`, 2);
+  while (rest.length > 0) {
+    if (rest[0] === '-C') {
+      if (!rest[1] || !existsSync(rest[1]) || !statSync(rest[1]).isDirectory()) {
+        fail(`bad -C directory: ${rest[1] ?? ''}`, 2);
+      }
+
+      cwd = resolve(rest[1]);
+      rest = rest.slice(2);
+    } else if (subcommand === 'review-package' && rest[0] === '--allow-empty') {
+      allowEmpty = true;
+      rest = rest.slice(1);
+    } else {
+      break;
     }
-
-    cwd = resolve(rest[1]);
-    rest = rest.slice(2);
   }
 
   switch (subcommand) {
@@ -1190,9 +1638,9 @@ function main() {
       break;
     case 'review-package':
       if (rest.length < 2 || rest.length > 4) {
-        fail('usage: sdd-ops.mjs review-package [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]', 2);
+        fail('usage: sdd-ops.mjs review-package [--allow-empty] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]', 2);
       }
-      cmdReviewPackage(rest[0], rest[1], rest[2], rest[3], cwd);
+      cmdReviewPackage(rest[0], rest[1], rest[2], rest[3], cwd, { allowEmpty });
       break;
     case 'cleanup':
       if (rest.length !== 1) fail('usage: sdd-ops.mjs cleanup [-C DIR] PLAN_FILE', 2);

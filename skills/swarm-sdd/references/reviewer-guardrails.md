@@ -7,12 +7,13 @@ Reference for `rev-task-<N>`, `rerev-task-<N>-r<R>`, `final-reviewer`, `final-re
 - You are strictly **read-only** on the repository — never mutate the working tree, index, `HEAD`, or branch state.
 - **No startup `read_board`:** Do **not** call `read_board` on startup — your full assignment is already in your initial message.
 - **No worker-spawned helpers:** Do **not** call `swarm` (`add`) or `invoke_subagent` to spawn helpers or sub-reviewers. Review is dispatched solely by the coordinator.
-- **Chunked Turn-1 diff/file reads (`> 800 lines` or `> 44 KB`):** `read_file` returns at most **800 lines OR 46,080 bytes (~45 KB)** per call. Whenever the brief states that the review diff, plan, or spec exceeds `800 lines` **or** `44 KB` (e.g., `517 lines, 48 KB` or `1,551 lines`), read all `StartLine`/`EndLine` chunks (e.g., `1–350`, `351–517`, or `1–800`, `801–1600`, ...) **in parallel on Turn 1** instead of discovering truncation on Turn 2.
+- **Chunked Turn-1 diff/file reads (precomputed byte-safe `DIFF_CHUNKS` / `PLAN_CHUNKS` / `SPEC_CHUNKS`):** `read_file` returns at most **800 lines OR 46,080 bytes (~45 KB)** per call. Whenever the brief provides `DIFF_CHUNKS`, `PLAN_CHUNKS`, or `SPEC_CHUNKS` (precomputed to stay `<= 800 lines` AND `<= 40 KB` UTF-8, even for dense multi-byte content), read **all** listed `StartLine`/`EndLine` chunks **in parallel on Turn 1** (if chunk ranges are absent and a file exceeds `800 lines` or `44 KB`, split into `<= 40 KB` parallel chunks on Turn 1 instead of discovering truncation on Turn 2). When the brief specifies linked-spec section line windows (`StartLine–EndLine`) for a per-task review, read **only** those assigned sections rather than the full spec (`final-reviewer` reads the full spec via `SPEC_CHUNKS`).
 
-## 2. Diff-First Review, Search-before-Read & Verified-HEAD Gate Deduplication
+## 2. Diff-First Review, Line-Numbered Diffs, Batched Reads & Gate Deduplication
 
 - Read the review package diff, brief/spec/plan, report/ledger, and `<workspace>/project-conventions.md` first.
-- **Search-before-Read & batched follow-ups:** Inspect files outside the diff **only** for a concrete named risk, caller, schema/DTO boundary, or migration check. On `> 200`-line files, run read-only `Select-String` first (batching multiple lookups into one command) to locate exact lines, then **batch** parallel `<= 80`-line `StartLine`/`EndLine` windows in one turn rather than scanning large files chunk-by-chunk across sequential turns. Do not crawl unrelated configs or re-read full changed files already shown completely in the diff.
+- **Line-numbered diffs — do not re-read diffed files just for line numbers:** `sdd-ops.mjs review-package` annotates every context and added line with its exact target-file line number (`<line>|+...` for added lines, `<line>| ...` for context lines, `-|-...` for removed lines). Cite exact `file:line` directly from those annotations instead of re-reading newly added/changed files from disk or running `Select-String` solely to look up line numbers.
+- **Batched outside-diff reads (protect implementer KV cache):** Inspect files outside the diff **only** for a concrete named risk, caller, schema/DTO boundary, or migration check. Batch **all** needed outside-diff reads into **1–2 parallel turns** rather than 4–6 sequential piecemeal turns so per-task reviews finish quickly (`< 150s`), keeping the live implementer's KV cache warm if a fix round is needed. Read any referenced file `<= 450 lines` in a single `read_file` call instead of splitting it across turns; on `> 450`-line files, batch read-only `Select-String` lookups first, then batch parallel `<= 80`-line `StartLine`/`EndLine` windows in one turn. Do not crawl unrelated configs or re-read full changed files already shown completely in the diff.
 - **Do not re-run verified `HEAD` gates:** When the brief lists **Verified HEAD Gates** for the exact `HEAD` commit, do **not** re-run identical test, lint, typecheck, or build commands. Run commands only if `HEAD` changed, a report claim looks suspect, or an unverified gap exists.
 - **PowerShell 5.1 search & log-tail hygiene:**
   - Search recursively via `Get-ChildItem -Path <dir> -File -Recurse | Select-String -Pattern ... | Select-Object -First 40` (never `Select-String -Path 'dir/**/*'`). Exclude bulk data/fixture files when grepping UI copy so output never truncates.
@@ -24,13 +25,22 @@ Reference for `rev-task-<N>`, `rerev-task-<N>-r<R>`, `final-reviewer`, `final-re
 
 When resumed via `@mention` for a scoped re-review:
 1. When woken by `[board] the latest message is #<H>`, call `read_board(since: H - 1)` so you fetch **only** the coordinator's scoped re-review `@mention` (skipping intermediate board posts).
-2. Read the new `FIX_BASE..HEAD` diff package **first** (in parallel `StartLine`/`EndLine` chunks if `> 800 lines` or `> 44 KB`) and use targeted `<= 80`-line `StartLine`/`EndLine` disk reads only if a hunk lacks context (never re-read unchanged files or full files covered by the diff).
-3. Verdict every open finding `ADDRESSED` or `NOT ADDRESSED` with `file:line` evidence verified against the new diff/disk (never pre-fix memory).
+2. Read the new `FIX_BASE..HEAD` diff package **first** (in parallel using `DIFF_CHUNKS` if multi-chunk) and use targeted `<= 80`-line `StartLine`/`EndLine` disk reads only if a hunk lacks context (never re-read unchanged files or full files covered by the diff).
+3. Verdict every open finding `ADDRESSED` or `NOT ADDRESSED` with `file:line` evidence verified against the new line-numbered diff/disk (never pre-fix memory).
 4. Flag new `Critical`/`Important` regressions introduced in `FIX_BASE..HEAD` only; list untouched-code issues as non-blocking `Out-of-Scope Observations`.
+5. Write the complete scoped re-review to the assigned `<review-report-path>` (`<workspace>/task-<N>-review-r<R>.md` or `<workspace>/final-review-w<W>.md`), then batch `write_file(<review-report-path>)` + concise `<= 15`-line `post_message(@coordinator ...)` + `swarm_wait` **in the same turn**.
 
-## 4. Required Output Formats & Clean Parking
+## 4. File-Based Review Report, Concise Board Handoff & Clean Parking
 
-Report `file:line` evidence for every finding and check. Call `post_message` addressed to `@coordinator` and `swarm_wait` **in the same turn** (never emit a follow-up prose turn after `post_message`).
+Report `file:line` evidence for every finding and check. **Write your complete structured review** (using the exact template below) to the assigned `<review-report-path>` (`<workspace>/task-<N>-review-r<R>.md` or `<workspace>/final-review-w<W>.md`), then batch `write_file(<review-report-path>)` + a concise `post_message` addressed to `@coordinator` + `swarm_wait` **in the same turn** (never emit a follow-up prose turn after `post_message`).
+
+**Board handoff contract (under 15 lines — never paste the full review body onto the public board):**
+- Assessment (`Approved` / `Needs fixes` / `Ready to merge: Yes | No | With fixes`) and Spec Compliance (`✅` / `❌`)
+- Issue counts: `Critical: <c> | Important: <i> | Minor: <m>`
+- `Cannot verify`: 1-line list (or `none`)
+- If `Approved` with `Minor > 0`: 1-line summary per deferred minor so coordinator can ledger it without extra reads
+- If `Needs fixes`: 1-line title + `file:line` per Critical/Important finding
+- Full review report file path (`<review-report-path>`)
 
 ### Per-Task Review (`rev-task-<N>`, `rerev-task-<N>-r<R>`)
 
