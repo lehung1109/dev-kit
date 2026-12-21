@@ -18,16 +18,18 @@ Applies to every replacement/escalation worker (`impl-task-<N>-esc`, `impl-task-
 - Inspect `git status` and `git diff` **first** before writing code.
 - Build on valid uncommitted partial work left by the killed predecessor, or cleanly revert broken partial edits, before making your final commits.
 
-## 3. Mandatory Pre-Report Gate
+## 3. Mandatory Pre-Report Gate & Report Contract
 
-Before committing and reporting `DONE`, execute and log all three sections in your report file (`task-<N>-report.md` or final-fix report):
+Before committing and reporting `DONE`, execute and log all three sections in your report file (`<workspace>/task-<N>-report.md` or final-fix report):
 
 1. **Spec / Findings Checklist:** Line-by-line confirmation of every requirement, edge case, or open finding (`file:line` or verified behavior).
-2. **Conventions Self-Audit:** Explicit audit of your own `git diff` against `<workspace>/project-conventions.md`, fixing any violation before committing.
+2. **Conventions Self-Audit:** Explicit audit of your own `git diff` against `<workspace>/project-conventions.md`, fixing any violation before committing. Run `git diff` **before or in parallel with** launching slow/async verification gates so you do not burn an extra waiting turn while gates run.
 3. **Verification Evidence:** Exact commands run and pristine command output:
    - **Format-first & fail-fast order:** If `<workspace>/project-conventions.md` lists a scoped auto-formatter (e.g., `npx biome check --write <touched-files>`), run it on your touched files **before** running slow test/typecheck gates, and order fast checks (lint/format) ahead of slow checks (`tsc`/full suite) to fail fast. If only a pure formatting edit is needed after tests and typecheck already passed, re-run only the formatter/linter check rather than re-running slow typecheck/full suites unnecessarily.
    - **Per-task implementers (`impl-task-*`):** Run all **Per-Task Fast Gates** defined in `<workspace>/project-conventions.md` (focused tests + affected lint/typecheck; add broader tests only when the task brief explicitly requires them).
    - **Final-review fixers (`final-fixer*`):** Run **Final-Wave Full Gates** defined in `<workspace>/project-conventions.md` (full test suite + full build/lint/typecheck).
+
+**Board handoff contract (under 15 lines):** Once your commit succeeds (returning SHA + `--stat`), batch `write_file(<report-path>)` + `post_message(@coordinator ...)` + `swarm_wait` **in the same final turn**. Include **only**: Status (`DONE` | `DONE_WITH_CONCERNS` | `BLOCKED` | `NEEDS_CONTEXT`), commits created (short SHA + subject), one-line test & gate summary, concerns (if any), and the report file path.
 
 ## 4. Execution & Context Hygiene
 
@@ -35,10 +37,10 @@ Before committing and reporting `DONE`, execute and log all three sections in yo
 - **No `swarm_wait` or `manage_task` polling for terminal commands:** Run long build/test/lint/typecheck commands with `WaitMsBeforeAsync: 10000` (and `NotificationTimeoutSeconds` when appropriate) and wait for automatic task-completion notifications — **never** call `swarm_wait` or `manage_task` in a loop to poll background `run_command` tasks.
 - **No unaddressed interim board posts & clean parking:** Call `post_message` + `swarm_wait` **in the same turn** (never emit a follow-up prose turn after `post_message`) **only** when reporting an explicit status (`DONE`, `DONE_WITH_CONCERNS`, `NEEDS_CONTEXT`, `BLOCKED`) addressed to `@coordinator`. Never post an unaddressed interim status update and park.
 - **Keep context lean & inspect logs by tail/search only:**
-  - For large repository files (>300 lines, e.g., test suites or legacy stylesheets with embedded assets), search first or follow the coordinator's `StartLine`/`EndLine` hint rather than reading entire unrelated files end-to-end.
+  - For large repository files (>300 lines, e.g., test suites or legacy stylesheets with embedded assets), search first or follow the coordinator's `StartLine`/`EndLine` hint rather than reading entire unrelated files end-to-end. Batch parallel `read_file` windows (e.g., head + tail) in one turn when inspecting >300-line files.
   - For verbose test/lint/build output, set `$env:NO_COLOR = '1'` (where supported) and redirect stdout/stderr to a log file under `<workspace>/`. **Never** call `read_file` starting at line 1 on a redirected log file — inspect failures and summaries via `Get-Content <log> -Tail 60` or `Select-String -Path <log> -Pattern 'FAIL|ERROR|Error|SyntaxError' -Context 2,4 | Select-Object -Last 40`.
-- **Fail-fast minimal git commits:** Keep `git add` + `git commit` in a dedicated minimal command with an explicit exit-code check between steps (`git add -- <files>; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; git commit -m "..."`) so any blocked write fails cleanly without running follow-up commands.
-- **Windows PowerShell search & synthetic CLI probes:** On Windows PowerShell 5.1, always search recursively via `Get-ChildItem -Path <dir> -File -Recurse | Select-String -Pattern ...` (never `Select-String -Path 'dir/**/*'`, which throws `Access is denied` on subdirectories). Cap synthetic stdin/temp-file CLI probes (e.g., linter/formatter stdin checks) at 2 attempts before falling back to `<tool> explain <rule>` or config inspection.
+- **Fail-fast minimal git commits with inline stats:** Keep `git add` + `git commit` + commit stats in one dedicated command with explicit exit-code checks (`git add -- <files>; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; git commit -m "..."; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; git log -n 1 --stat`) so exact SHA and file stats are immediately available for your report without an extra follow-up `git show`/`git status` turn.
+- **Windows PowerShell search, line counts & synthetic CLI probes:** On Windows PowerShell 5.1, search recursively via `Get-ChildItem -Path <dir> -File -Recurse | Select-String -Pattern ... | Select-Object -First 40` (never `Select-String -Path 'dir/**/*'`, which throws `Access is denied` on subdirectories; exclude bulk data/fixture files when grepping UI copy). Never use `(Get-Content <f> | Measure-Object -Line).Lines` (skips blank lines on PowerShell 5.1 — use `(Get-Content <f>).Count`). Cap synthetic stdin/temp-file CLI probes (e.g., linter/formatter stdin checks) at 2 attempts before falling back to `<tool> explain <rule>` or config inspection.
 
 ## 5. Strict No-Guessing Escalation & No-Helpers Rule
 

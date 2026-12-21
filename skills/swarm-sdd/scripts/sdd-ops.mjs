@@ -11,6 +11,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -57,6 +58,245 @@ function resolveRepoRoot(cwd) {
   }
 
   return realpathSync(res.stdout.trim());
+}
+
+function detectIsWorktree(repoRoot) {
+  const gitDirRes = runGit(['rev-parse', '--git-dir'], repoRoot, true);
+  const commonDirRes = runGit(['rev-parse', '--git-common-dir'], repoRoot, true);
+
+  if (gitDirRes.status !== 0 || commonDirRes.status !== 0) {
+    return false;
+  }
+
+  const resolveGitPath = (raw) => {
+    const abs = resolve(repoRoot, raw.trim());
+    return existsSync(abs) ? realpathSync(abs) : abs;
+  };
+
+  const gitDir = toPosixPath(resolveGitPath(gitDirRes.stdout));
+  const commonDir = toPosixPath(resolveGitPath(commonDirRes.stdout));
+
+  if (process.platform === 'win32') {
+    return gitDir.toLowerCase() !== commonDir.toLowerCase();
+  }
+
+  return gitDir !== commonDir;
+}
+
+function countExactLines(text) {
+  if (text.length === 0) {
+    return 0;
+  }
+
+  let count = 1;
+
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      count += 1;
+    }
+  }
+
+  if (text.charCodeAt(text.length - 1) === 10) {
+    count -= 1;
+  }
+
+  return count;
+}
+
+const ROOT_CONFIG_EXACT = new Set([
+  'package.json',
+  'tsconfig.json',
+  'biome.json',
+  'biome.jsonc',
+  '.editorconfig',
+  '.prettierrc',
+  '.prettierrc.json',
+  '.prettierrc.js',
+  '.prettierrc.cjs',
+  '.prettierrc.mjs',
+  'pyproject.toml',
+  'Cargo.toml',
+  'go.mod',
+  'AGENTS.md',
+  'CLAUDE.md',
+  'GEMINI.md',
+]);
+
+const ROOT_CONFIG_PREFIXES = [
+  'eslint.config.',
+  '.eslintrc',
+  'vitest.config.',
+  'jest.config.',
+  'playwright.config.',
+  'next.config.',
+  'vite.config.',
+];
+
+function detectConfigFiles(repoRoot) {
+  const found = [];
+  const entries = readdirSync(repoRoot, { withFileTypes: true });
+
+  for (const entry of entries) {
+    if (!entry.isFile()) {
+      continue;
+    }
+
+    const name = entry.name;
+
+    if (ROOT_CONFIG_EXACT.has(name) || ROOT_CONFIG_PREFIXES.some((prefix) => name.startsWith(prefix))) {
+      found.push(name);
+    }
+  }
+
+  const copilotInstructions = join(repoRoot, '.github', 'copilot-instructions.md');
+
+  if (existsSync(copilotInstructions) && statSync(copilotInstructions).isFile()) {
+    found.push('.github/copilot-instructions.md');
+  }
+
+  for (const relDir of ['.agents/rules', '.github/instructions']) {
+    const dirAbs = join(repoRoot, relDir);
+
+    if (!existsSync(dirAbs) || !statSync(dirAbs).isDirectory()) {
+      continue;
+    }
+
+    for (const entry of readdirSync(dirAbs, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.md')) {
+        found.push(`${relDir}/${entry.name}`);
+      }
+    }
+  }
+
+  found.sort();
+  return found;
+}
+
+function stripTrailingLineRange(token) {
+  const colonIdx = token.lastIndexOf(':');
+
+  if (colonIdx <= 1) {
+    return token;
+  }
+
+  const suffix = token.slice(colonIdx + 1);
+
+  if (suffix.length === 0) {
+    return token;
+  }
+
+  let hasDigit = false;
+
+  for (let i = 0; i < suffix.length; i += 1) {
+    const code = suffix.charCodeAt(i);
+
+    if (isAsciiDigit(code)) {
+      hasDigit = true;
+    } else if (code !== 45 && code !== 76 && code !== 108) {
+      // Allow '-', 'L', 'l' in line ranges like :10-40 or :L10-L40
+      return token;
+    }
+  }
+
+  return hasDigit ? token.slice(0, colonIdx) : token;
+}
+
+function extractPlanFileLines(rawLines, repoRoot) {
+  const fence = { in: false, ch: '', len: 0, line: 0, hidden: false };
+  const seen = new Set();
+  const results = [];
+  const posixRoot = toPosixPath(repoRoot).replace(/\/+$/, '');
+  const rootPrefix = process.platform === 'win32' ? `${posixRoot.toLowerCase()}/` : `${posixRoot}/`;
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const line = rawLines[idx];
+    stepCodeFence(line, fence, idx + 1);
+
+    if (fence.in) {
+      continue;
+    }
+
+    let cursor = 0;
+
+    while (cursor < line.length) {
+      const open = line.indexOf('`', cursor);
+
+      if (open === -1) {
+        break;
+      }
+
+      const close = line.indexOf('`', open + 1);
+
+      if (close === -1) {
+        break;
+      }
+
+      const rawToken = line.slice(open + 1, close).trim();
+      cursor = close + 1;
+
+      if (
+        rawToken.length === 0 ||
+        rawToken.length > 260 ||
+        rawToken.includes(' ') ||
+        rawToken.includes('://') ||
+        rawToken.includes('*') ||
+        rawToken.startsWith('-') ||
+        rawToken.startsWith('/') ||
+        rawToken.includes('..')
+      ) {
+        continue;
+      }
+
+      const stripped = stripTrailingLineRange(rawToken.replaceAll('\\', '/'));
+      const cleaned = stripped.startsWith('./') ? stripped.slice(2) : stripped;
+
+      if (!cleaned.includes('/') && !cleaned.includes('.')) {
+        continue;
+      }
+
+      const key = process.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
+
+      if (seen.has(key)) {
+        continue;
+      }
+
+      const candidateAbs = resolve(repoRoot, cleaned);
+
+      if (!existsSync(candidateAbs)) {
+        continue;
+      }
+
+      let st;
+
+      try {
+        st = statSync(candidateAbs);
+      } catch {
+        continue;
+      }
+
+      if (!st.isFile() || st.size > 2 * 1024 * 1024) {
+        continue;
+      }
+
+      const realPosix = toPosixPath(realpathSync(candidateAbs));
+      const realCompare = process.platform === 'win32' ? realPosix.toLowerCase() : realPosix;
+
+      if (!realCompare.startsWith(rootPrefix)) {
+        continue;
+      }
+
+      seen.add(key);
+      const relPosix = realPosix.slice(posixRoot.length + 1);
+      const lineCount = countExactLines(readFileSync(candidateAbs, 'utf8'));
+      results.push(`${relPosix}:${lineCount}`);
+
+      if (results.length >= 60) {
+        return results;
+      }
+    }
+  }
+
+  return results;
 }
 
 /**
@@ -708,12 +948,15 @@ function cmdSetup(planArg, cwd) {
   const shortHead = runGit(['rev-parse', '--short', 'HEAD'], repoRoot).stdout.trim();
   const statusOut = runGit(['status', '--porcelain'], repoRoot).stdout;
   const dirtyCount = statusOut.split(/\r?\n/).filter((l) => l.length > 0).length;
+  const isWorktree = detectIsWorktree(repoRoot);
+  const configFiles = detectConfigFiles(repoRoot);
 
   const progressExists = existsSync(join(workspace, 'progress.md'));
   const conventionsExists = existsSync(join(workspace, 'project-conventions.md'));
 
   const planText = readFileSync(planAbs, 'utf8');
   const parsed = parsePlan(planText);
+  const fileLines = extractPlanFileLines(parsed.rawLines, repoRoot);
 
   if (parsed.topLevelTaskIds.length === 0) {
     fail(`sdd-ops: no Task headings found in ${planArg}`, 3);
@@ -749,6 +992,9 @@ function cmdSetup(planArg, cwd) {
     `HEAD=${head}`,
     `SHORT_HEAD=${shortHead}`,
     `DIRTY_COUNT=${dirtyCount}`,
+    `IS_WORKTREE=${isWorktree}`,
+    `CONFIG_FILES=${configFiles.join(',')}`,
+    `FILE_LINES=${fileLines.join(',')}`,
     `PROGRESS_EXISTS=${progressExists}`,
     `CONVENTIONS_EXISTS=${conventionsExists}`,
     `TASKS=${parsed.topLevelTaskIds.join(',')}`,
@@ -860,6 +1106,7 @@ function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd) {
 
   writeAtomic(outPath, pkgContent);
   const bytes = Buffer.byteLength(pkgContent, 'utf8');
+  const lines = countExactLines(pkgContent);
 
   process.stdout.write(
     [
@@ -869,6 +1116,7 @@ function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd) {
       `SHORT_BASE=${baseShort}`,
       `SHORT_HEAD=${headShort}`,
       `COMMITS=${commitCount}`,
+      `LINES=${lines}`,
       `BYTES=${bytes}`,
       `DIRTY_COUNT=${dirtyCount}`,
     ].join('\n') + '\n',
@@ -876,15 +1124,16 @@ function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd) {
 }
 
 function cmdCleanup(planArg, cwd) {
-  const { workspace } = resolveWorkspace(planArg, cwd, { create: false });
+  const { workspace, repoRoot } = resolveWorkspace(planArg, cwd, { create: false });
+  const isWorktree = detectIsWorktree(repoRoot);
 
   if (!workspace || !existsSync(workspace)) {
-    process.stdout.write('REMOVED=false\n');
+    process.stdout.write(`REMOVED=false\nIS_WORKTREE=${isWorktree}\n`);
     return;
   }
 
   rmSync(workspace, { recursive: true, force: true });
-  process.stdout.write(`REMOVED=true\nWORKSPACE=${toPosixPath(workspace)}\n`);
+  process.stdout.write(`REMOVED=true\nWORKSPACE=${toPosixPath(workspace)}\nIS_WORKTREE=${isWorktree}\n`);
 }
 
 // --- CLI Entrypoint ---

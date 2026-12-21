@@ -86,6 +86,7 @@ test('setup extracts all tasks, handles code fences, subtasks, phase headings, a
     const kv = parseKv(res.stdout);
 
     assert.equal(kv.BRANCH, 'feature/test-sdd');
+    assert.equal(kv.IS_WORKTREE, 'false');
     assert.equal(kv.TASKS, '1,2');
     assert.equal(kv.TASK_COUNT, '2');
     assert.equal(kv.PROGRESS_EXISTS, 'false');
@@ -146,9 +147,11 @@ test('review-package resolves HEAD, validates range, and cleanup removes only ow
     assert.equal(pkgKv.COMMITS, '1');
     assert.equal(pkgKv.BASE, baseSha);
     assert.notEqual(pkgKv.HEAD, baseSha);
+    assert.ok(Number(pkgKv.LINES) > 5);
     assert.ok(existsSync(pkgKv.DIFF_PATH));
 
     const diffBody = readFileSync(pkgKv.DIFF_PATH, 'utf8');
+    assert.equal(Number(pkgKv.LINES), diffBody.trimEnd().split('\n').length);
     assert.ok(diffBody.includes('## Commits'));
     assert.ok(diffBody.includes('feat: update readme'));
     assert.ok(diffBody.includes('+Updated.'));
@@ -156,6 +159,9 @@ test('review-package resolves HEAD, validates range, and cleanup removes only ow
     // Cleanup removes Alpha workspace without touching Beta workspace.
     const cleanRes = runOps(['cleanup', 'docs/alpha/plan.md'], repo);
     assert.equal(cleanRes.status, 0, cleanRes.stderr);
+    const cleanKv = parseKv(cleanRes.stdout);
+    assert.equal(cleanKv.REMOVED, 'true');
+    assert.equal(cleanKv.IS_WORKTREE, 'false');
     assert.equal(existsSync(setupA.WORKSPACE), false);
     assert.equal(existsSync(setupB.WORKSPACE), true);
   } finally {
@@ -178,6 +184,67 @@ test('unclosed code fence hiding a Task heading fails with exit code 4', () => {
     assert.equal(res.status, 4);
     assert.match(res.stderr, /never closes/);
   } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('setup detects CONFIG_FILES, IS_WORKTREE, and exact FILE_LINES including blank lines', () => {
+  const repo = initTempRepo();
+  const wtDir = mkdtempSync(join(tmpdir(), 'sdd-ops-wt-'));
+  rmSync(wtDir, { recursive: true, force: true });
+
+  try {
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    mkdirSync(join(repo, '.agents', 'rules'), { recursive: true });
+    mkdirSync(join(repo, 'docs', 'plans'), { recursive: true });
+
+    writeFileSync(join(repo, 'package.json'), '{"name":"demo"}\n', 'utf8');
+    writeFileSync(join(repo, 'eslint.config.mjs'), 'export default [];\n', 'utf8');
+    writeFileSync(join(repo, '.agents', 'rules', 'local.md'), '# Local rule\n', 'utf8');
+    // 7 lines total including 3 blank lines (PowerShell Measure-Object -Line would miscount this as 4).
+    writeFileSync(join(repo, 'src', 'app.ts'), 'const a = 1;\n\nconst b = 2;\n\n\nconst c = 3;\nexport { a, b, c };\n', 'utf8');
+
+    const planPath = join(repo, 'docs', 'plans', '2026-12-21-lines.md');
+    writeFileSync(
+      planPath,
+      [
+        '# Plan',
+        '',
+        '### Task 1: Edit app',
+        '- Modify: `src/app.ts:1-5`',
+        '- Also inspect `README.md` and missing `src/new-file.ts`.',
+        '```ts',
+        '// Fenced backtick `package.json` should be ignored here',
+        '```',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const res = runOps(['setup', 'docs/plans/2026-12-21-lines.md'], repo);
+    assert.equal(res.status, 0, res.stderr);
+    const kv = parseKv(res.stdout);
+
+    assert.equal(kv.IS_WORKTREE, 'false');
+    assert.deepEqual(kv.CONFIG_FILES.split(','), [
+      '.agents/rules/local.md',
+      'eslint.config.mjs',
+      'package.json',
+    ]);
+    assert.deepEqual(kv.FILE_LINES.split(','), ['src/app.ts:7', 'README.md:1']);
+
+    // Verify worktree detection inside a real linked git worktree.
+    execFileSync('git', ['worktree', 'add', '-b', 'wt-branch', wtDir], { cwd: repo });
+    mkdirSync(join(wtDir, 'docs', 'plans'), { recursive: true });
+    writeFileSync(join(wtDir, 'docs', 'plans', 'wt-plan.md'), '# WT\n\n### Task 1: X\nDo X.\n', 'utf8');
+
+    const wtRes = runOps(['setup', 'docs/plans/wt-plan.md'], wtDir);
+    assert.equal(wtRes.status, 0, wtRes.stderr);
+    const wtKv = parseKv(wtRes.stdout);
+    assert.equal(wtKv.IS_WORKTREE, 'true');
+  } finally {
+    spawnSync('git', ['worktree', 'remove', '--force', wtDir], { cwd: repo });
+    rmSync(wtDir, { recursive: true, force: true });
     rmSync(repo, { recursive: true, force: true });
   }
 });
