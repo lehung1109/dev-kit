@@ -18,7 +18,7 @@ Before claiming that an external library, framework, plugin, CLI, or package ver
 
 # Prefer O(1) CSS Selectors
 
-When writing, refactoring, or reviewing CSS/SCSS selectors across any project:
+When writing, refactoring, or reviewing CSS/SCSS selectors (unless the target repository's explicit style rules or linter configuration require otherwise):
 
 1. **Prioritize O(1) flat class selectors first:** Target elements directly via single flat classes (e.g., BEM `.block__element`, `.block--modifier`) and same-element pseudo-classes/attributes (`:hover`, `:focus-visible`, `:disabled`, `[hidden]`, `[aria-expanded="true"]`) so browsers resolve matches via direct hash lookup with minimal style invalidation.
 2. **Avoid `:is()`, `:where()`, and DOM-walking combinators:** Do not use `:is(...)` or `:where(...)` (write explicit comma-separated selectors such as `&:hover, &:focus-visible` instead), and avoid deep descendant chains (`.a .b .c`), general sibling scans (`~`), universal selectors (`*`), or `:not()` containing combinators. Represent container or state variations with explicit modifier classes or `data-*` attributes whenever you control the markup or script.
@@ -26,7 +26,7 @@ When writing, refactoring, or reviewing CSS/SCSS selectors across any project:
 
 # Use CSS Logical Properties
 
-When writing, refactoring, or reviewing CSS, SCSS, CSS-in-JS, or utility classes (e.g., Tailwind CSS) across any project:
+When writing, refactoring, or reviewing CSS, SCSS, CSS-in-JS, or utility classes (e.g., Tailwind CSS), unless the target repository's established conventions or style rules explicitly enforce physical properties:
 
 1. **Default to logical properties for spacing, positioning, borders, and alignment:** Use flow-relative properties (`padding-inline`, `padding-block`, `padding-inline-start/end`, `margin-inline`, `margin-block`, `inset-inline`, `inset-block`, `border-inline`, `border-block`, `border-start-start-radius`, `scroll-padding-inline/block`, `scroll-margin-inline/block`, `overflow-inline/block`) and logical keywords (`text-align: start/end`, `float`/`clear: inline-start/inline-end`) instead of physical `top`/`right`/`bottom`/`left` equivalents so layouts adapt automatically across LTR, RTL, and vertical writing modes. In utility frameworks like Tailwind CSS, apply the same rule (`ps-*`/`pe-*`, `ms-*`/`me-*`, `start-*`/`end-*`, `border-s-*`/`border-e-*`, `rounded-s-*`/`rounded-e-*`, `text-start`/`text-end` over `pl-*`/`pr-*`/`ml-*`/`mr-*`/`left-*`/`right-*`).
 2. **Split multi-value physical shorthands into logical axes:** Never use 2-, 3-, or 4-value `padding`, `margin`, `inset`, `border-width`, `border-color`, `border-style`, or `border-radius` shorthands — they map to physical `top`/`right`/`bottom`/`left` sides and break under RTL or vertical writing modes. Write explicit `*-block` / `*-inline` (or `*-start` / `*-end`) declarations instead (e.g., `padding-block: 8px; padding-inline: 16px;` instead of `padding: 8px 16px;`, and `margin-block: 0; margin-inline: auto;` instead of `margin: 0 auto;`).
@@ -50,7 +50,7 @@ When writing, refactoring, or reviewing DOM controllers, progressive enhancers, 
 
 # Avoid Pass-Through Re-Exports
 
-When writing, refactoring, or reviewing modules across any project (especially `.ts`, `.tsx`, `.js`, `.jsx`):
+When writing, refactoring, or reviewing modules (especially `.ts`, `.tsx`, `.js`, `.jsx`), unless the target repository's architecture or framework conventions explicitly require barrel/facade modules:
 
 1. **Import directly from the canonical source module:** Consumers — including unit tests — must import symbols (constants, types, helpers, components) directly from the module that defines them, never through an intermediate component, page, controller, or helper file. When extracting shared code into a helper, update all callers and tests to import from the new helper instead of leaving a pass-through re-export behind for compatibility.
 2. **No pass-through or daisy-chained re-exports in regular modules:** Do not add `export { X } from './other'`, `export type { T } from './other'`, `export * from './other'`, or `import { X } from './other'; export { X }` in component, page, controller, or helper files. Every export of a regular module should be defined and owned by that module so the dependency graph stays flat, tree-shakeable, and free of hidden chunk coupling or dead imports.
@@ -67,7 +67,7 @@ When designing, writing, refactoring, or reviewing code across any language:
 
 # Readable Code Formatting and Purposeful Comments
 
-When writing, refactoring, or reviewing code across any language (including `.tsx` / `.jsx` components):
+When writing, refactoring, or reviewing code across any language (including `.tsx` / `.jsx` components), deferring to the repository's active formatter/linter configuration whenever rules conflict:
 
 1. **Separate logical blocks with blank lines:** Leave a blank line between distinct logical phases within a function or block — especially between variable declarations/setup statements and subsequent control-flow statements (`if`/`else`, `switch`, `for`, `while`, `try`/`catch`), as well as before final `return` or `throw` statements when preceded by multi-line logic. Never pack variable declarations tightly against branching or loop blocks.
 2. **Give JSX/TSX markup and component bodies breathing room:** In `.tsx`/`.jsx` files, separate distinct or multi-line sibling elements (e.g., `<header>`, `<div>`, `<footer>`, component blocks) and consecutive `{...}` JSX expression blocks (conditional renders, `.map(...)` lists) with a blank line. Keep tightly coupled short leaf siblings compact (e.g., `<h2>` + `<p>`, `<label>` + `<input>`, adjacent action buttons in one group). Inside component bodies, separate logical sections (hooks/state, derived values, handlers/effects, `return`) with blank lines.
