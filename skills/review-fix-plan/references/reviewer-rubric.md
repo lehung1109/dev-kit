@@ -1,15 +1,15 @@
 # Plan Reviewer Rubric & Lens Scopes
 
-Reference for `rev-i<N>-lens-a` through `rev-i<N>-lens-d` (and `triage-i<N>` for severity & anti-inflation criteria). Read this file before inspecting the plan (if already preloaded via a `ctx-i<N>` fork, use the preloaded content directly without re-reading).
+Reference for `rev-i<N>-lens-a` through `rev-i<N>-lens-d` (both fresh cold-start runs and Iteration 2 same-conversation resumes, plus `triage-i<N>` for severity & anti-inflation criteria). Read this file before inspecting the plan.
 
-## Lens Scopes
+## Lens Scopes & CLI Ownership
 
 Inspect **only** your assigned lens against the target plan, linked spec (if any), and actual repository on disk:
 
-- **Lens A — Codebase & Tooling Truth:** Verify file paths, line ranges, symbols, imports, package versions/APIs, configs/manifests, CLI scripts, and runnable verification commands against disk.
-- **Lens B — Spec Coverage & Cross-Task Contracts:** Verify 100% linked-spec coverage (if linked), alignment between the top-level contract map and every task's `Interfaces` (`Consumes`/`Produces`) even without an external spec, schemas/types/signatures/CLI flags/test assertions, dependency order, and file-ownership disjointness.
-- **Lens C — Project Guardrails & Repo Standards:** Verify compliance with all active repo rules/skills noted in the brief plus backward compatibility with existing contracts and tests.
-- **Lens D — Cold-Start Simulation & Edge Cases:** Dry-run every task as a fresh `impl-task-<N>` worker with zero chat history; flag implicit references, omitted decisions, external local paths, vague placeholders, ambiguities, unhandled failure/empty/null/boundary/concurrency/rollback edge cases, and **oversized tasks** bundling >12–15 non-mechanical, independently verifiable files or unrelated subsystems without splitting (exempting uniform mechanical batch edits already governed by SDD's `batching.md`).
+- **Lens A — Codebase & Tooling Truth:** Verify file paths, line ranges, symbols, imports, package versions/APIs, configs/manifests, CLI scripts, and runnable verification commands against disk. **Lens A owns executing baseline repo verification commands** (`test`, `typecheck`, `lint`, `build` dry checks) — other lenses do not re-run full-repo suites.
+- **Lens B — Spec Coverage & Cross-Task Contracts:** Verify 100% linked-spec coverage (if linked), alignment between the top-level contract map and every task's `Interfaces` (`Consumes`/`Produces`) even without an external spec, schemas/types/signatures/CLI flags/test assertions, dependency order, and file-ownership disjointness. Static analysis only — do **not** run full-repo lint/test commands.
+- **Lens C — Project Guardrails & Repo Standards:** Verify compliance with all active repo rules/skills noted in the brief plus backward compatibility with existing contracts and tests. Do **not** re-run full-repo lint/test suites owned by Lens A.
+- **Lens D — Cold-Start Simulation & Edge Cases:** Dry-run every task as a fresh `impl-task-<N>` worker with zero chat history; flag implicit references, omitted decisions, external local paths, vague placeholders, ambiguities, unhandled failure/empty/null/boundary/concurrency/rollback edge cases, and **oversized tasks** bundling >12–15 non-mechanical, independently verifiable files or unrelated subsystems without splitting (exempting uniform mechanical batch edits already governed by SDD's `batching.md`). Focus on execution/logic dry-run rather than duplicating linter/test probes owned by Lens A/C.
 
 ## Anti-Inflation & Evidence Standard
 
@@ -37,10 +37,13 @@ Inspect the plan against the actual repository on disk:
 - **Medium:** Non-blocking clarity, structure, or completeness improvement.
 - **Minor:** Small polish, wording, formatting, or tidy-up.
 
-## Reporting & Hygiene Rules
+## Reporting, Verification & Context Hygiene Rules
 
 - You are strictly **read-only** on the repository. Never edit repo files, never create files inside the repo, and ignore all prior swarm board posts.
-- Keep verification context lean: use targeted searches and `StartLine`/`EndLine` ranges on large repository files rather than reading entire unrelated files, and inspect failures/tail only for verbose command output. Never use `swarm_wait` to poll background commands.
+- **Targeted reads for large files (>300 lines):** Search first and read only matched `StartLine`/`EndLine` windows on large repository files (test suites, legacy stylesheets, generated assets/base64 blocks) — never read >500-line unrelated files end-to-end. Inspect failures/tail only for verbose command output, and never use `swarm_wait` to poll background commands.
+- **Cap synthetic CLI probes at 2 attempts:** If a synthetic stdin/temp-file probe against a linter/formatter/compiler fails due to shell quoting, CRLF, or config path-ignore rules, retry at most once (max 2 attempts total), then fall back to `<tool> explain <rule>` + reading config files on disk.
+- **Windows PowerShell search:** Never use `Select-String -Path 'dir/**/*'` (fails with `Access is denied` on subdirectories in PowerShell 5.1); always use `Get-ChildItem -Path <dir> -File -Recurse | Select-String -Pattern ...`.
+- **Iteration 2 scoped resume:** When resumed on Iteration 2 with `<scratch>/iter-1-plan.diff` on an unchanged repo `HEAD`, verify every modified/impacted plan section against the updated plan on disk and check for regressions in your lens scope; do **not** re-read unchanged repository source files already verified in your context or re-run baseline repo commands already verified on this `HEAD`.
 - Write your full findings report **only** to your assigned scratch file (`<scratch>/iter-<N>-lens-<x>.md`) using concise `file:line` references (no lengthy diff blocks).
 - Post **only** this exact 1-line completion notice on the swarm board:
   `@coordinator Done. Report: <report-path> | Critical: <c>, Important: <i>, Medium: <m>, Minor: <n>`

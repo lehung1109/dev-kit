@@ -31,7 +31,8 @@ Before committing and reporting `DONE`, execute and log all three sections in yo
 
 - **No `swarm_wait` polling for terminal commands:** Run long build/test/lint/typecheck commands with `WaitMsBeforeAsync: 10000` (and `NotificationTimeoutSeconds` when appropriate) and wait for automatic task-completion notifications — **never** call `swarm_wait` in a loop to poll background `run_command` tasks.
 - **No unaddressed interim board posts:** Call `post_message` + `swarm_wait` **only** when reporting an explicit status (`DONE`, `DONE_WITH_CONCERNS`, `NEEDS_CONTEXT`, `BLOCKED`) addressed to `@coordinator`. Never post an unaddressed interim status update and park.
-- **Keep context lean:** Use targeted searches and `StartLine`/`EndLine` ranges on large repository files rather than reading entire unrelated files. For verbose test/lint/typecheck output, redirect stdout/stderr to a log file (e.g., under `<workspace>/`) and inspect only failures or the tail instead of dumping full logs into context.
+- **Keep context lean:** For large repository files (>300 lines, e.g., test suites or legacy stylesheets with embedded assets), search first and read only targeted `StartLine`/`EndLine` windows rather than reading entire unrelated files end-to-end. For verbose test/lint/typecheck output, redirect stdout/stderr to a log file (e.g., under `<workspace>/`) and inspect only failures or the tail instead of dumping full logs into context.
+- **Windows PowerShell search & synthetic CLI probes:** On Windows PowerShell 5.1, always search recursively via `Get-ChildItem -Path <dir> -File -Recurse | Select-String -Pattern ...` (never `Select-String -Path 'dir/**/*'`, which throws `Access is denied` on subdirectories). Cap synthetic stdin/temp-file CLI probes (e.g., linter/formatter stdin checks) at 2 attempts before falling back to `<tool> explain <rule>` or config inspection.
 
 ## 5. Strict No-Guessing Escalation & No-Helpers Rule
 

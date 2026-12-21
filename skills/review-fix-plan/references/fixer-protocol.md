@@ -4,7 +4,7 @@ Reference for `fixer-i<N>` and `fixer-i<N>-esc`. Read this file before editing t
 
 ## Mandatory Fix Rules
 
-1. **Read before editing & fix every item in `Verified Findings`:** Inspect the full target plan and any referenced repository files on disk before applying edits. Address every `Critical`, `Important`, `Medium`, and `Minor` item (including demoted-to-`Medium` items); do not defer items.
+1. **Read before editing & fix every item in `Verified Findings`:** Inspect the full target plan and referenced repository files on disk before applying edits (using targeted `StartLine`/`EndLine` windows on large >300-line files rather than reading entire test/legacy files end-to-end). Address every `Critical`, `Important`, `Medium`, and `Minor` item (including demoted-to-`Medium` items); do not defer items.
 2. **Respect triage sections:** Follow `Cross-Lens Conflict Resolutions`. Treat `Dropped False Positives` as read-only audit history (never apply them or count them in `Skipped false positives`).
 3. **Skip only verified false positives:** Skip an item from `Verified Findings` **only** on concrete disk evidence of a false positive missed by triage; log the exact `file:line` or command evidence in your fix report and count **only** those newly rejected items in `Skipped false positives: <y>`.
 4. **Preserve standalone completeness:** Inline concrete values, types, signatures, paths, and decisions directly into the plan. Never use delta phrasing ("updated per review", "as discussed"). Keep cross-task `Interfaces` and verification commands synchronized.
