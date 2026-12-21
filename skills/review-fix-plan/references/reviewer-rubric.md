@@ -1,6 +1,6 @@
 # Plan Reviewer Rubric & Lens Scopes
 
-Reference for `rev-i<N>-lens-a` through `rev-i<N>-lens-d` (and `triage-i<N>` for severity & anti-inflation criteria). Read this file before inspecting the plan.
+Reference for `rev-i<N>-lens-a` through `rev-i<N>-lens-d` (and `triage-i<N>` for severity & anti-inflation criteria). Read this file before inspecting the plan (if already preloaded via a `ctx-i<N>` fork, use the preloaded content directly without re-reading).
 
 ## Lens Scopes
 

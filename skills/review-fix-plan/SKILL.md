@@ -4,10 +4,11 @@ description: >-
   Manual slash command only (never auto-invoke). Iterative plan review,
   independent triage Evidence Gate, and auto-fix loop via swarm (4-lens fresh
   review on Iteration 1; selectively rerunning failed or fixer-impacted lenses
-  on Iteration 2+) until zero post-triage Critical/Important issues remain.
-  Pins Gemini 4 Neon (High) for reviewers and escalated fixers, Gemini Helium
-  (High) for triage and plan fixers, and Gemini Helium (Low, else Gemini
-  Helium) for the stall monitor.
+  on Iteration 2+; sharing a neutral read-only context primer ctx-i<N> forked to
+  parallel reviewers when 2+ lenses are active) until zero post-triage
+  Critical/Important issues remain. Pins Gemini 4 Neon (High) for ctx-i<N>,
+  reviewers, and escalated fixers, Gemini Helium (High) for triage and plan
+  fixers, and Gemini Helium (Low, else Gemini Helium) for the stall monitor.
 disable-model-invocation: true
 ---
 
@@ -45,6 +46,7 @@ Use any file path in `$ARGUMENTS` as the target document and apply any focus ins
 | Role | Roster Name Pattern | Required Model |
 |------|---------------------|----------------|
 | Stall monitor | `monitor` | **Gemini Helium (Low if available, else Gemini Helium)** |
+| Neutral context primer (only when `active_lenses.length >= 2`) | `ctx-i<N>` | **Gemini 4 Neon (High)** |
 | Active parallel lens reviewers (all 4 on Iteration 1; failed + touched on Iteration 2+) | `rev-i<N>-lens-a`, `rev-i<N>-lens-b`, `rev-i<N>-lens-c`, `rev-i<N>-lens-d` | **Gemini 4 Neon (High)** |
 | Triage & Evidence Gate adjudicator (when raw Critical + Important > 0) | `triage-i<N>` | **Gemini Helium (High if available, else Gemini Helium)** |
 | Iteration plan fixer (initial pass) | `fixer-i<N>` | **Gemini Helium (High if available, else Gemini Helium)** |
@@ -53,7 +55,8 @@ Use any file path in `$ARGUMENTS` as the target document and apply any focus ins
 - **Non-negotiable rules:**
   - Always pass `model` and `workspace: "inherit"` explicitly on every `swarm` `action: "add"` (never `share`/`branch`, which isolate edits and delete on `kill`).
   - If effort-tier variants are not listed separately by `swarm` `action: "models"`, map **Gemini 4 Neon (High)** → **Gemini 4 Neon** and **Gemini Helium (Low)** / **Gemini Helium (High)** → **Gemini Helium** while still passing `model` explicitly.
-  - Never downgrade reviewers or `fixer-i<N>-esc` below **Gemini 4 Neon (High)** (fallback **Gemini 4 Neon**), and never downgrade `triage-i<N>` or `fixer-i<N>` below **Gemini Helium (High)** (fallback **Gemini Helium** — never use `Medium` or `Low` for non-monitor workers).
+  - Never downgrade `ctx-i<N>`, reviewers, or `fixer-i<N>-esc` below **Gemini 4 Neon (High)** (fallback **Gemini 4 Neon**), and never downgrade `triage-i<N>` or `fixer-i<N>` below **Gemini Helium (High)** (fallback **Gemini Helium** — never use `Medium` or `Low` for non-monitor workers).
+  - **Strict fork isolation:** Only active `rev-i<N>-lens-*` reviewers within Iteration `N` may `fork: "ctx-i<N>"` (same model: **Gemini 4 Neon (High)**). Never `fork: "coordinator"`, never fork across different models, and never fork `triage-i<N>`, `fixer-i<N>`, `fixer-i<N>-esc`, or any Iteration `N+1` worker from `ctx-i<N>` or each other.
   - **No worker-spawned helpers (include in every brief):** *"Do NOT call `swarm` (`add`) or `invoke_subagent` to spawn helpers, reviewers, triage workers, or fixers. All workers are dispatched solely by the coordinator."*
   - **Board hygiene & scratch handoff:** Never paste rubrics, full findings, diffs, or recaps onto the board — pass resolved absolute paths to `<refs>/*.md` and `<scratch>/*.md`. Every worker must post **only** the 1-line completion notice defined in its reference file.
 
@@ -63,14 +66,21 @@ Repeat up to **10 iterations** (unless overridden in `$ARGUMENTS`). Initialize b
 
 ### Step 1: Independent Fresh Active-Lens Review (Gemini 4 Neon (High))
 
-1. **Snapshot baseline working tree:** Record `git status --porcelain` and the target plan's hash/mtime before spawning reviewers (so pre-existing uncommitted files are tolerated while unintended mutations by read-only workers are caught).
-2. Spawn **brand-new cold-start reviewers** simultaneously via `swarm` `action: "add"` (`workspace: "inherit"`, **Gemini 4 Neon (High)**) **only** for `active_lenses` (all 4 on Iteration 1; `next_active` from Step 3 on Iteration 2+). Never reuse reviewers, never spawn `retired_lenses`, and never include prior findings or chat recap:
-   - `rev-i<N>-lens-a` → `<scratch>/iter-<N>-lens-a.md` (**Lens A**)
-   - `rev-i<N>-lens-b` → `<scratch>/iter-<N>-lens-b.md` (**Lens B**)
-   - `rev-i<N>-lens-c` → `<scratch>/iter-<N>-lens-c.md` (**Lens C**)
-   - `rev-i<N>-lens-d` → `<scratch>/iter-<N>-lens-d.md` (**Lens D**)
-3. Each reviewer brief contains **only**: (1) target plan + linked spec path (if any) + active repo rules/skills list from Target Resolution #2, (2) `$ARGUMENTS` focus constraints, (3) assigned lens (`Lens A`–`Lens D`) and resolved absolute path `<refs>/reviewer-rubric.md` ("read this first"), and (4) assigned scratch path, read-only/ignore-board rules, and the no-worker-spawned-helpers rule.
-4. Kill all spawned active reviewers immediately upon completion via `swarm` `action: "kill"`, then verify `git status --porcelain` and the target plan hash still match the pre-Step-1 baseline (if any read-only reviewer modified repo files, revert those unintended edits and note the violation before continuing).
+1. **Snapshot baseline working tree:** Record `git status --porcelain` and the target plan's hash/mtime before spawning any Step 1 worker (so pre-existing uncommitted files are tolerated while unintended mutations by read-only workers are caught).
+2. **Neutral context primer (`ctx-i<N>`, only when `active_lenses.length >= 2`):**
+   - When `active_lenses.length >= 2` (all 4 lenses on Iteration 1; 2–4 active lenses on Iteration 2+), spawn `ctx-i<N>` (`workspace: "inherit"`, **Gemini 4 Neon (High)**, fallback **Gemini 4 Neon** — identical to the lens reviewers) to preload the shared static corpus once for Iteration `N` so forked reviewers share an identical same-model conversation prefix.
+   - `ctx-i<N>` brief contains **only**: (1) the exact shared static file paths to read in parallel via `read_file` — target plan, linked spec (if any), resolved `<refs>/reviewer-rubric.md`, and concrete on-disk active repo rules/skills files from Target Resolution #2 (skipping already-injected global rules with no repo file to read), (2) strict **read-only & zero-commentary neutrality** ("do NOT review, summarize, interpret, flag issues, create files, edit repo files, or read any other repository source files; ignore all prior board posts"), (3) the no-worker-spawned-helpers rule, and (4) the exact 1-line completion notice: `@coordinator Ready. Loaded <k> shared files for Iteration <N>.`.
+   - Wait until `ctx-i<N>` posts its `Ready` notice and is `waiting`.
+   - When `active_lenses.length == 1`, skip `ctx-i<N>` entirely and spawn that single active lens directly cold-start without `fork`.
+3. **Spawn active lens reviewers simultaneously:**
+   - Spawn **only** `active_lenses` simultaneously via `swarm` `action: "add"` (`workspace: "inherit"`, **Gemini 4 Neon (High)**, fallback **Gemini 4 Neon** — passing `fork: "ctx-i<N>"` when `ctx-i<N>` ran, or cold-start without `fork` when `active_lenses.length == 1`). Never reuse reviewers across iterations, never spawn `retired_lenses`, and never include prior findings or chat recap:
+     - `rev-i<N>-lens-a` → `<scratch>/iter-<N>-lens-a.md` (**Lens A**)
+     - `rev-i<N>-lens-b` → `<scratch>/iter-<N>-lens-b.md` (**Lens B**)
+     - `rev-i<N>-lens-c` → `<scratch>/iter-<N>-lens-c.md` (**Lens C**)
+     - `rev-i<N>-lens-d` → `<scratch>/iter-<N>-lens-d.md` (**Lens D**)
+   - Each reviewer brief contains **only**: (1) when forked from `ctx-i<N>`, a concise note that the target plan, linked spec (if any), `<refs>/reviewer-rubric.md`, and on-disk active repo rules are already preloaded in its forked context (do **not** re-read unchanged preloaded files unless verifying truncated sections; proceed directly to independent codebase/disk verification for the assigned lens) — or, on cold-start single-lens / fallback spawns, the explicit paths to target plan + linked spec (if any) + active repo rules/skills + `<refs>/reviewer-rubric.md` ("read this first"), (2) `$ARGUMENTS` focus constraints, (3) assigned lens (`Lens A`–`Lens D`), and (4) assigned scratch path, read-only/ignore-board rules, and the no-worker-spawned-helpers rule.
+   - **Cold-start fallback:** If `ctx-i<N>` fails, deviates from read-only neutrality, or `swarm` rejects `fork`, immediately kill `ctx-i<N>` (if alive), verify/revert the working tree against the pre-Step-1 baseline, and spawn the active `rev-i<N>-lens-*` workers cold-start without `fork` (logging the fallback in the Iteration Log).
+4. **Cleanup & baseline check:** Kill `ctx-i<N>` (if spawned) together with all spawned active reviewers immediately upon Step 1 completion via `swarm` `action: "kill"`, then verify `git status --porcelain` and the target plan hash still match the pre-Step-1 baseline (if `ctx-i<N>` or any read-only reviewer modified repo files, revert those unintended edits and note the violation before continuing).
 
 ### Step 1.5: Independent Triage & Evidence Gate (Gemini Helium (High))
 
@@ -129,7 +139,7 @@ Default cap: **10 iterations** (overridable via `$ARGUMENTS`). Stop, kill all wo
 1. Kill `monitor` and any remaining worker so zero active workers remain.
 2. Output a concise summary with:
    - **Final Status:** `PASSED` (post-triage `0/0`, or fixer-verified `0/0`) or `STOPPED` (max iterations / oscillation / post-Neon persistence).
-   - **Iteration Log:** Per round — `Active`, `Retired`, `Woken` (with reason), raw active-lens breakdown, post-triage counts (`Critical / Important / Medium / Minor`, `Demoted`, `Dropped FP`, or `triage skipped (fast-path 0/0)`), fixes applied (noting whether Helium `fixer-i<N>` or Neon High `fixer-i<N>-esc` ran, or `fixer skipped (post-triage 0/0)`), and rejected FPs with evidence.
+   - **Iteration Log:** Per round — `Active`, `Retired`, `Woken` (with reason), any `ctx-i<N>` cold-start fallback (if occurred), raw active-lens breakdown, post-triage counts (`Critical / Important / Medium / Minor`, `Demoted`, `Dropped FP`, or `triage skipped (fast-path 0/0)`), fixes applied (noting whether Helium `fixer-i<N>` or Neon High `fixer-i<N>-esc` ran, or `fixer skipped (post-triage 0/0)`), and rejected FPs with evidence.
    - **Accepted Remaining Notes:** Remaining `Medium`/`Minor` items from the final passing round — sourced from disk-verified active lens scratch reports on fast-path `0/0`, or strictly from `Verified Findings` (excluding `Dropped False Positives` and any newly fixer-rejected FPs) in `<scratch>/iter-<N>-merged-findings.md` on post-triage `0/0` or fixer-verified `0/0`.
    - **Dropped False Positives:** Items dropped by `triage-i<N>` (confirmed by coordinator spot-check) or newly rejected by `fixer-i<N>` / `fixer-i<N>-esc` with disk evidence (if any).
    - **Updated File:** Clickable link to the target plan.
