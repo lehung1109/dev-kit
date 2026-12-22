@@ -132,26 +132,40 @@ const ROOT_CONFIG_PREFIXES = [
   'vite.config.',
 ];
 
-function detectConfigFiles(repoRoot) {
-  const found = [];
-  const entries = readdirSync(repoRoot, { withFileTypes: true });
+function detectConfigFiles(repoRoot, extraSubdirs = []) {
+  const foundSet = new Set();
+  const scanDir = (dirAbs, relPrefix) => {
+    if (!existsSync(dirAbs) || !statSync(dirAbs).isDirectory()) {
+      return;
+    }
 
-  for (const entry of entries) {
-    if (!entry.isFile()) {
+    for (const entry of readdirSync(dirAbs, { withFileTypes: true })) {
+      if (!entry.isFile()) {
+        continue;
+      }
+
+      const name = entry.name;
+
+      if (ROOT_CONFIG_EXACT.has(name) || ROOT_CONFIG_PREFIXES.some((prefix) => name.startsWith(prefix))) {
+        foundSet.add(relPrefix ? `${relPrefix}/${name}` : name);
+      }
+    }
+  };
+
+  scanDir(repoRoot, '');
+
+  for (const subDir of extraSubdirs) {
+    if (!subDir || subDir.includes('/') || subDir.includes('..') || subDir.startsWith('.')) {
       continue;
     }
 
-    const name = entry.name;
-
-    if (ROOT_CONFIG_EXACT.has(name) || ROOT_CONFIG_PREFIXES.some((prefix) => name.startsWith(prefix))) {
-      found.push(name);
-    }
+    scanDir(join(repoRoot, subDir), subDir);
   }
 
   const copilotInstructions = join(repoRoot, '.github', 'copilot-instructions.md');
 
   if (existsSync(copilotInstructions) && statSync(copilotInstructions).isFile()) {
-    found.push('.github/copilot-instructions.md');
+    foundSet.add('.github/copilot-instructions.md');
   }
 
   for (const relDir of ['.agents/rules', '.github/instructions']) {
@@ -163,13 +177,12 @@ function detectConfigFiles(repoRoot) {
 
     for (const entry of readdirSync(dirAbs, { withFileTypes: true })) {
       if (entry.isFile() && entry.name.endsWith('.md')) {
-        found.push(`${relDir}/${entry.name}`);
+        foundSet.add(`${relDir}/${entry.name}`);
       }
     }
   }
 
-  found.sort();
-  return found;
+  return Array.from(foundSet).sort();
 }
 
 function stripTrailingLineRange(token) {
@@ -333,7 +346,7 @@ function parseDirtyPaths(statusOut, limit = 10) {
   return paths;
 }
 
-function resolveCandidateRepoFile(rawToken, repoRoot, posixRoot, rootPrefix) {
+function resolveCandidateRepoFile(rawToken, repoRoot, posixRoot, rootPrefix, baseDir = null) {
   const token = rawToken.trim();
 
   if (
@@ -343,8 +356,7 @@ function resolveCandidateRepoFile(rawToken, repoRoot, posixRoot, rootPrefix) {
     token.includes('://') ||
     token.includes('*') ||
     token.startsWith('-') ||
-    token.startsWith('/') ||
-    token.includes('..')
+    token.startsWith('/')
   ) {
     return null;
   }
@@ -352,13 +364,22 @@ function resolveCandidateRepoFile(rawToken, repoRoot, posixRoot, rootPrefix) {
   const hashIdx = token.indexOf('#');
   const withoutAnchor = hashIdx > 0 ? token.slice(0, hashIdx) : token;
   const stripped = stripTrailingLineRange(withoutAnchor.replaceAll('\\', '/'));
+  const isParentRelative = stripped.startsWith('../');
+
+  if (stripped.includes('..') && (!baseDir || !isParentRelative)) {
+    return null;
+  }
+
   const cleaned = stripped.startsWith('./') ? stripped.slice(2) : stripped;
 
   if (!cleaned.includes('/') && !cleaned.includes('.')) {
     return null;
   }
 
-  const candidateAbs = resolve(repoRoot, cleaned);
+  const candidateAbs =
+    baseDir && (isParentRelative || stripped.startsWith('./'))
+      ? resolve(baseDir, stripped)
+      : resolve(repoRoot, cleaned);
 
   if (!existsSync(candidateAbs)) {
     return null;
@@ -389,7 +410,7 @@ function resolveCandidateRepoFile(rawToken, repoRoot, posixRoot, rootPrefix) {
   };
 }
 
-function collectLinePathTokens(line) {
+function collectLinePathTokens(line, { includeLinkText = false } = {}) {
   const tokens = [];
   let cursor = 0;
 
@@ -426,6 +447,15 @@ function collectLinePathTokens(line) {
     }
 
     tokens.push(line.slice(open + 2, close).trim());
+
+    if (includeLinkText) {
+      const labelStart = line.lastIndexOf('[', open - 1);
+
+      if (labelStart !== -1 && labelStart + 1 < open) {
+        tokens.push(line.slice(labelStart + 1, open).trim());
+      }
+    }
+
     cursor = close + 1;
   }
 
@@ -475,11 +505,24 @@ function extractSpecSections(specText, specLines) {
   return entries.join('|');
 }
 
-function extractLinkedSpecMetadata(rawLines, repoRoot, planId) {
+function isSpecLabeledLine(line) {
+  const lower = line.toLowerCase();
+  return (
+    lower.includes('spec:') ||
+    lower.includes('spec**:') ||
+    lower.includes('**spec') ||
+    lower.includes('design:') ||
+    lower.includes('design**:') ||
+    lower.includes('**design')
+  );
+}
+
+function extractLinkedSpecMetadata(rawLines, repoRoot, planAbs, planId) {
   const fence = { in: false, ch: '', len: 0, line: 0, hidden: false };
   const posixRoot = toPosixPath(repoRoot).replace(/\/+$/, '');
   const rootPrefix = process.platform === 'win32' ? `${posixRoot.toLowerCase()}/` : `${posixRoot}/`;
   const planCompare = process.platform === 'win32' ? planId.toLowerCase() : planId;
+  const planDir = dirname(planAbs);
   const seen = new Set();
   let preferred = null;
   let fallback = null;
@@ -496,8 +539,10 @@ function extractLinkedSpecMetadata(rawLines, repoRoot, planId) {
       break;
     }
 
-    for (const token of collectLinePathTokens(line)) {
-      const resolved = resolveCandidateRepoFile(token, repoRoot, posixRoot, rootPrefix);
+    const labeled = isSpecLabeledLine(line);
+
+    for (const token of collectLinePathTokens(line, { includeLinkText: true })) {
+      const resolved = resolveCandidateRepoFile(token, repoRoot, posixRoot, rootPrefix, planDir);
 
       if (!resolved || !resolved.relPosix.toLowerCase().endsWith('.md')) {
         continue;
@@ -517,7 +562,7 @@ function extractLinkedSpecMetadata(rawLines, repoRoot, planId) {
         break;
       }
 
-      if (!fallback) {
+      if (labeled && !fallback) {
         fallback = resolved;
       }
     }
@@ -1316,6 +1361,41 @@ function cmdWorkspace(planArg, cwd) {
   process.stdout.write(`${toPosixPath(workspace)}\n`);
 }
 
+function extractTouchedFileLines(repoRoot, baseFull, headFull, limit = 25) {
+  const nameOut = runGit(['diff', '--name-only', `${baseFull}..${headFull}`], repoRoot).stdout;
+  const posixRoot = toPosixPath(repoRoot).replace(/\/+$/, '');
+  const rootPrefix = process.platform === 'win32' ? `${posixRoot.toLowerCase()}/` : `${posixRoot}/`;
+  const results = [];
+
+  for (const rawLine of nameOut.split(/\r?\n/)) {
+    const rel = rawLine.trim();
+
+    if (!rel) {
+      continue;
+    }
+
+    const resolved = resolveCandidateRepoFile(rel, repoRoot, posixRoot, rootPrefix);
+
+    if (!resolved) {
+      continue;
+    }
+
+    const text = readUtf8TextIfNotBinary(resolved.absPath);
+
+    if (text === null) {
+      continue;
+    }
+
+    results.push(`${resolved.relPosix}:${countExactLines(text)}`);
+
+    if (results.length >= limit) {
+      break;
+    }
+  }
+
+  return results;
+}
+
 function cmdSetup(planArg, cwd) {
   const { workspace, repoRoot, planAbs, planExists } = resolveWorkspace(planArg, cwd);
 
@@ -1330,7 +1410,6 @@ function cmdSetup(planArg, cwd) {
   const dirtyCount = statusOut.split(/\r?\n/).filter((l) => l.length > 0).length;
   const dirtyFiles = dirtyCount > 0 ? parseDirtyPaths(statusOut, 10) : [];
   const isWorktree = detectIsWorktree(repoRoot);
-  const configFiles = detectConfigFiles(repoRoot);
 
   const progressExists = existsSync(join(workspace, 'progress.md'));
   const conventionsExists = existsSync(join(workspace, 'project-conventions.md'));
@@ -1342,7 +1421,16 @@ function cmdSetup(planArg, cwd) {
   const parsed = parsePlan(planText);
   const planId = computePlanId(planAbs, repoRoot);
   const fileLines = extractPlanFileLines(parsed.rawLines, repoRoot);
-  const linkedSpec = extractLinkedSpecMetadata(parsed.rawLines, repoRoot, planId);
+  const referencedTopDirs = Array.from(
+    new Set(
+      fileLines
+        .map((entry) => entry.slice(0, entry.lastIndexOf(':')))
+        .filter((p) => p.includes('/'))
+        .map((p) => p.slice(0, p.indexOf('/'))),
+    ),
+  );
+  const configFiles = detectConfigFiles(repoRoot, referencedTopDirs);
+  const linkedSpec = extractLinkedSpecMetadata(parsed.rawLines, repoRoot, planAbs, planId);
 
   if (parsed.topLevelTaskIds.length === 0) {
     fail(`sdd-ops: no Task headings found in ${planArg}`, 3);
@@ -1512,6 +1600,7 @@ function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd, { allowEmpty =
         'DIFF_CHUNKS=',
         `DIRTY_COUNT=${dirtyCount}`,
         'COMMIT_LIST=',
+        'TOUCHED_FILE_LINES=',
       ].join('\n') + '\n',
     );
     return;
@@ -1550,6 +1639,7 @@ function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd, { allowEmpty =
   const bytes = Buffer.byteLength(pkgContent, 'utf8');
   const lines = countExactLines(pkgContent);
   const diffChunks = computeSafeChunkRanges(pkgContent);
+  const touchedFileLines = extractTouchedFileLines(repoRoot, baseFull, headFull);
 
   process.stdout.write(
     [
@@ -1564,6 +1654,7 @@ function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd, { allowEmpty =
       `DIFF_CHUNKS=${diffChunks}`,
       `DIRTY_COUNT=${dirtyCount}`,
       `COMMIT_LIST=${commitList}`,
+      `TOUCHED_FILE_LINES=${touchedFileLines.join(',')}`,
     ].join('\n') + '\n',
   );
 }

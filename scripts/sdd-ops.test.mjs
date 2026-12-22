@@ -423,3 +423,114 @@ test('review-package supports --allow-empty and annotates multi-hunk diffs with 
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('setup resolves relative ../specs links safely, ignores non-spec md fallback, and detects nested-dir CONFIG_FILES', () => {
+  const repo = initTempRepo();
+  const outsideDir = mkdtempSync(join(tmpdir(), 'sdd-ops-outside-'));
+
+  try {
+    mkdirSync(join(repo, 'docs', 'superpowers', 'specs'), { recursive: true });
+    mkdirSync(join(repo, 'docs', 'superpowers', 'plans'), { recursive: true });
+    mkdirSync(join(repo, 'publishing', 'ep1'), { recursive: true });
+    mkdirSync(join(repo, 'video_studio', 'src'), { recursive: true });
+
+    writeFileSync(join(outsideDir, 'escape-spec.md'), '# Escape\n## Secret\nNope.\n', 'utf8');
+    writeFileSync(
+      join(repo, 'docs', 'superpowers', 'specs', '2026-12-22-demo-design.md'),
+      ['# Demo Spec', '', '## 1. Contract', 'Details.', ''].join('\n'),
+      'utf8',
+    );
+    writeFileSync(join(repo, 'publishing', 'ep1', 'PUBLISH_GUIDE.md'), '# Publish Guide\n## 1. YouTube\nCopy.\n', 'utf8');
+    writeFileSync(join(repo, 'AGENTS.md'), '# Root rules\n', 'utf8');
+    writeFileSync(join(repo, 'video_studio', 'package.json'), '{"name":"video-studio"}\n', 'utf8');
+    writeFileSync(join(repo, 'video_studio', 'tsconfig.json'), '{"compilerOptions":{}}\n', 'utf8');
+    writeFileSync(join(repo, 'video_studio', 'src', 'index.ts'), 'export const ok = true;\n', 'utf8');
+
+    // Case 1: relative ../specs link + nested app dir + non-spec markdown table entry.
+    const planRel = 'docs/superpowers/plans/2026-12-22-demo.md';
+    writeFileSync(
+      join(repo, planRel),
+      [
+        '# Demo Plan',
+        '',
+        '**Spec:** [docs/superpowers/specs/2026-12-22-demo-design.md](../specs/2026-12-22-demo-design.md)',
+        '',
+        '| File | Action |',
+        '| --- | --- |',
+        '| `publishing/ep1/PUBLISH_GUIDE.md` | Regenerate |',
+        '| `video_studio/src/index.ts` | Modify |',
+        '',
+        '### Task 1: Update video studio',
+        'Edit `video_studio/src/index.ts`.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const res = runOps(['setup', planRel], repo);
+    assert.equal(res.status, 0, res.stderr);
+    const kv = parseKv(res.stdout);
+
+    assert.equal(kv.SPEC_PATH, 'docs/superpowers/specs/2026-12-22-demo-design.md');
+    assert.equal(kv.SPEC_LINES, '4');
+    assert.equal(kv.SPEC_SECTIONS, '1. Contract:3-4');
+    assert.deepEqual(kv.CONFIG_FILES.split(','), [
+      'AGENTS.md',
+      'video_studio/package.json',
+      'video_studio/tsconfig.json',
+    ]);
+
+    // Case 2: plan with NO spec link (only PUBLISH_GUIDE.md + path traversal escape attempt) must NOT emit SPEC_PATH.
+    const noSpecPlan = 'docs/superpowers/plans/2026-12-22-no-spec.md';
+    writeFileSync(
+      join(repo, noSpecPlan),
+      [
+        '# No Spec Plan',
+        '',
+        'See [outside](../../../../escape-spec.md) and `publishing/ep1/PUBLISH_GUIDE.md`.',
+        '',
+        '### Task 1: Update guide',
+        'Regenerate `publishing/ep1/PUBLISH_GUIDE.md`.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const noSpecRes = runOps(['setup', noSpecPlan], repo);
+    assert.equal(noSpecRes.status, 0, noSpecRes.stderr);
+    const noSpecKv = parseKv(noSpecRes.stdout);
+    assert.equal(noSpecKv.SPEC_PATH, undefined);
+  } finally {
+    rmSync(outsideDir, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('review-package emits exact TOUCHED_FILE_LINES for modified and newly created text files', () => {
+  const repo = initTempRepo();
+
+  try {
+    mkdirSync(join(repo, 'docs'), { recursive: true });
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'plan.md'), '# Plan\n\n### Task 1: Create module\nCreate `src/mod.ts`.\n', 'utf8');
+    const setupKv = parseKv(runOps(['setup', 'docs/plan.md'], repo).stdout);
+    const baseSha = setupKv.HEAD;
+
+    // --allow-empty emits empty TOUCHED_FILE_LINES.
+    const emptyKv = parseKv(runOps(['review-package', '--allow-empty', 'docs/plan.md', baseSha, 'HEAD'], repo).stdout);
+    assert.equal(emptyKv.TOUCHED_FILE_LINES, '');
+
+    // Add a new text file (5 lines including blank line) + binary file (must be excluded).
+    writeFileSync(join(repo, 'src', 'mod.ts'), 'export const a = 1;\n\nexport const b = 2;\n\nexport const c = a + b;\n', 'utf8');
+    writeFileSync(join(repo, 'src', 'icon.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0a]));
+    execFileSync('git', ['add', 'src/mod.ts', 'src/icon.png'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'feat: add mod and icon'], { cwd: repo });
+
+    const pkgRes = runOps(['review-package', 'docs/plan.md', baseSha, 'HEAD'], repo);
+    assert.equal(pkgRes.status, 0, pkgRes.stderr);
+    const pkgKv = parseKv(pkgRes.stdout);
+    assert.equal(pkgKv.TOUCHED_FILE_LINES, 'src/mod.ts:5');
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
