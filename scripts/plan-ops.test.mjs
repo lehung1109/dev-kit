@@ -417,3 +417,145 @@ test('setup resolves file:/// spec links, uses 2-pass fair symbol budgeting with
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('setup resolves unique basenames, 1-hop relative imports, subproject manifests, and prioritizes plan-mentioned symbols', () => {
+  const repo = initTempRepo();
+  const scratch = mkdtempSync(join(tmpdir(), 'plan-ops-scratch-'));
+
+  try {
+    mkdirSync(join(repo, 'video_studio', 'src', 'bespoke'), { recursive: true });
+    mkdirSync(join(repo, 'video_studio', 'src', 'qa'), { recursive: true });
+    mkdirSync(join(repo, 'video_studio', 'node_modules', 'fake'), { recursive: true });
+    mkdirSync(join(repo, 'docs', 'superpowers', 'plans'), { recursive: true });
+
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n', 'utf8');
+    writeFileSync(join(repo, 'video_studio', 'package.json'), '{"name":"video_studio"}\n', 'utf8');
+    writeFileSync(join(repo, 'video_studio', 'tsconfig.json'), '{"compilerOptions":{}}\n', 'utf8');
+    writeFileSync(join(repo, 'video_studio', 'node_modules', 'fake', 'domProbe.ts'), 'export const ignored = 1;\n', 'utf8');
+
+    writeFileSync(
+      join(repo, 'video_studio', 'src', 'qa', 'domProbe.ts'),
+      'export const OPACITY_CUTOFF = 0.05;\nexport function collectDomProbe() { return []; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(repo, 'video_studio', 'src', 'qa', 'geometryQa.ts'),
+      'export const LANDSCAPE_TOP_SAFE_MARGIN = 24;\nexport function getQaSafeZoneRect() { return null; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(repo, 'video_studio', 'src', 'bespoke', 'frameMath.ts'),
+      "import { getQaSafeZoneRect } from '../qa/geometryQa';\nexport function clamp(v: number) { return v; }\n",
+      'utf8',
+    );
+
+    const manyTypes = [
+      ...Array.from({ length: 24 }, (_, i) => `export type UnusedLegacyType${i} = string;`),
+      'export type VoiceMode = "normal" | "narration";',
+      'export interface TimelineData { scenes: string[]; }',
+      '',
+    ].join('\n');
+    writeFileSync(join(repo, 'video_studio', 'src', 'types.ts'), manyTypes, 'utf8');
+
+    const planRel = 'docs/superpowers/plans/2026-12-22-indexing.md';
+    writeFileSync(
+      join(repo, planRel),
+      [
+        '# Indexing Plan',
+        '',
+        '### Task 1: Check imports and types',
+        '- Verify `video_studio/src/bespoke/frameMath.ts` and `domProbe.ts`.',
+        '- Check `VoiceMode` and `TimelineData` in `video_studio/src/types.ts` plus `LANDSCAPE_TOP_SAFE_MARGIN`.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const res = runOps(['setup', planRel, scratch], repo);
+    assert.equal(res.status, 0, res.stderr);
+
+    const indexText = readFileSync(join(scratch, 'repo-index.txt'), 'utf8');
+    assert.ok(indexText.includes('video_studio/src/qa/domProbe.ts'), indexText);
+    assert.ok(!indexText.includes('node_modules/fake/domProbe.ts'), indexText);
+    assert.ok(indexText.includes('video_studio/src/qa/geometryQa.ts'), indexText);
+    assert.ok(indexText.includes('LANDSCAPE_TOP_SAFE_MARGIN'), indexText);
+    assert.ok(indexText.includes('.gitignore'), indexText);
+    assert.ok(indexText.includes('video_studio/package.json'), indexText);
+    assert.ok(indexText.includes('video_studio/tsconfig.json'), indexText);
+    assert.ok(indexText.includes('L25: export type VoiceMode = "normal" | "narration";'), indexText);
+    assert.ok(indexText.includes('L26: export interface TimelineData { scenes: string[]; }'), indexText);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('baseline and diff detect disjoint vs scope-overlapping HEAD changes and plan SHA mismatches', () => {
+  const repo = initTempRepo();
+  const scratch = mkdtempSync(join(tmpdir(), 'plan-ops-scratch-'));
+
+  try {
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    mkdirSync(join(repo, 'publishing', 'other_ep'), { recursive: true });
+    mkdirSync(join(repo, 'docs'), { recursive: true });
+
+    writeFileSync(join(repo, 'src', 'core.ts'), 'export const CORE = 1;\n', 'utf8');
+    writeFileSync(join(repo, 'AGENTS.md'), '# Rules\n', 'utf8');
+    const planRel = 'docs/plan.md';
+    writeFileSync(join(repo, planRel), '# Plan\n\n### Task 1: Core\n- Update `src/core.ts`.\n', 'utf8');
+
+    execFileSync('git', ['add', 'src/core.ts', 'AGENTS.md', planRel], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'add core and plan'], { cwd: repo });
+
+    const setupKv = parseKv(runOps(['setup', planRel, scratch], repo).stdout);
+    const iter1Head = setupKv.HEAD;
+    const iter1Sha = setupKv.PLAN_SHA256;
+
+    // 1. Unchanged HEAD & matching SHA
+    const sameRes = runOps(
+      ['baseline', planRel, scratch, '--since-head', iter1Head, '--expect-sha', iter1Sha],
+      repo,
+    );
+    assert.equal(sameRes.status, 0, sameRes.stderr);
+    const sameKv = parseKv(sameRes.stdout);
+    assert.equal(sameKv.HEAD_CHANGED, 'false');
+    assert.equal(sameKv.HEAD_OVERLAPS_SCOPE, 'false');
+    assert.equal(sameKv.PLAN_SHA_MATCHES, 'true');
+
+    // 2. Parallel commit touching only an unrelated episode asset -> HEAD_OVERLAPS_SCOPE=false
+    writeFileSync(join(repo, 'publishing', 'other_ep', 'diagram.svg'), '<svg/>\n', 'utf8');
+    execFileSync('git', ['add', 'publishing/other_ep/diagram.svg'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'unrelated episode asset'], { cwd: repo });
+
+    writeFileSync(join(repo, planRel), '# Plan\n\n### Task 1: Core\n- Update `src/core.ts` safely.\n', 'utf8');
+    const disjointDiff = runOps(['diff', planRel, scratch, '--iter', '1', '--since-head', iter1Head], repo);
+    assert.equal(disjointDiff.status, 0, disjointDiff.stderr);
+    const disjointKv = parseKv(disjointDiff.stdout);
+    assert.equal(disjointKv.HEAD_CHANGED, 'true');
+    assert.equal(disjointKv.HEAD_CHANGED_FILES, 'publishing/other_ep/diagram.svg');
+    assert.equal(disjointKv.HEAD_OVERLAPS_SCOPE, 'false');
+
+    const shaDriftRes = runOps(
+      ['baseline', planRel, scratch, '--expect-head', iter1Head, '--expect-sha', iter1Sha],
+      repo,
+    );
+    assert.equal(shaDriftRes.status, 0, shaDriftRes.stderr);
+    const shaDriftKv = parseKv(shaDriftRes.stdout);
+    assert.equal(shaDriftKv.PLAN_SHA_MATCHES, 'false');
+    assert.equal(shaDriftKv.HEAD_OVERLAPS_SCOPE, 'false');
+
+    // 3. Commit touching an indexed code file -> HEAD_OVERLAPS_SCOPE=true
+    writeFileSync(join(repo, 'src', 'core.ts'), 'export const CORE = 2;\n', 'utf8');
+    execFileSync('git', ['add', 'src/core.ts'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'modify indexed file'], { cwd: repo });
+
+    const overlapRes = runOps(['baseline', planRel, scratch, '--since-head', iter1Head], repo);
+    assert.equal(overlapRes.status, 0, overlapRes.stderr);
+    const overlapKv = parseKv(overlapRes.stdout);
+    assert.equal(overlapKv.HEAD_CHANGED, 'true');
+    assert.equal(overlapKv.HEAD_OVERLAPS_SCOPE, 'true');
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
