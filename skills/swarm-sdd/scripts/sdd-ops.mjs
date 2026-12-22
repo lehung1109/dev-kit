@@ -346,40 +346,87 @@ function parseDirtyPaths(statusOut, limit = 10) {
   return paths;
 }
 
-function resolveCandidateRepoFile(rawToken, repoRoot, posixRoot, rootPrefix, baseDir = null) {
-  const token = rawToken.trim();
+function isWindowsDrivePath(value) {
+  return (
+    value.length >= 3 &&
+    value[1] === ':' &&
+    value[2] === '/' &&
+    ((value[0] >= 'a' && value[0] <= 'z') || (value[0] >= 'A' && value[0] <= 'Z'))
+  );
+}
 
-  if (
-    token.length === 0 ||
-    token.length > 260 ||
-    token.includes(' ') ||
-    token.includes('://') ||
-    token.includes('*') ||
-    token.startsWith('-') ||
-    token.startsWith('/')
-  ) {
+function parseFileUri(raw) {
+  if (!raw.toLowerCase().startsWith('file://')) {
     return null;
   }
 
-  const hashIdx = token.indexOf('#');
-  const withoutAnchor = hashIdx > 0 ? token.slice(0, hashIdx) : token;
+  let rest = raw.slice('file://'.length);
+
+  if (rest.toLowerCase().startsWith('localhost/')) {
+    rest = rest.slice('localhost'.length);
+  }
+
+  let decoded = rest;
+
+  try {
+    decoded = decodeURIComponent(rest);
+  } catch {
+    decoded = rest;
+  }
+
+  // Strip leading slash before Windows drive letters (e.g., file:///f:/projects/... -> f:/projects/...)
+  if (
+    decoded.length >= 3 &&
+    decoded[0] === '/' &&
+    decoded[2] === ':' &&
+    ((decoded[1] >= 'a' && decoded[1] <= 'z') || (decoded[1] >= 'A' && decoded[1] <= 'Z'))
+  ) {
+    decoded = decoded.slice(1);
+  }
+
+  return decoded;
+}
+
+function resolveCandidateRepoFile(rawToken, repoRoot, posixRoot, rootPrefix, baseDir = null) {
+  const token = rawToken.trim();
+
+  if (token.length === 0 || token.length > 320 || token.includes('*') || token.startsWith('-')) {
+    return null;
+  }
+
+  const fromFileUri = token.toLowerCase().startsWith('file://');
+
+  if (!fromFileUri && (token.includes(' ') || token.includes('://') || token.startsWith('/'))) {
+    return null;
+  }
+
+  const rawPath = fromFileUri ? parseFileUri(token) : token;
+
+  if (!rawPath || rawPath.length === 0) {
+    return null;
+  }
+
+  const hashIdx = rawPath.indexOf('#');
+  const withoutAnchor = hashIdx > 0 ? rawPath.slice(0, hashIdx) : rawPath;
   const stripped = stripTrailingLineRange(withoutAnchor.replaceAll('\\', '/'));
-  const isParentRelative = stripped.startsWith('../');
+  const isParentRelative = !fromFileUri && stripped.startsWith('../');
 
   if (stripped.includes('..') && (!baseDir || !isParentRelative)) {
     return null;
   }
 
-  const cleaned = stripped.startsWith('./') ? stripped.slice(2) : stripped;
+  const cleaned = !fromFileUri && stripped.startsWith('./') ? stripped.slice(2) : stripped;
 
   if (!cleaned.includes('/') && !cleaned.includes('.')) {
     return null;
   }
 
   const candidateAbs =
-    baseDir && (isParentRelative || stripped.startsWith('./'))
-      ? resolve(baseDir, stripped)
-      : resolve(repoRoot, cleaned);
+    fromFileUri || isAbsolute(cleaned) || isWindowsDrivePath(cleaned)
+      ? resolve(cleaned)
+      : baseDir && (isParentRelative || stripped.startsWith('./'))
+        ? resolve(baseDir, stripped)
+        : resolve(repoRoot, cleaned);
 
   if (!existsSync(candidateAbs)) {
     return null;
@@ -1596,6 +1643,95 @@ function resolveDiffContextLines(repoRoot, baseFull, headFull, explicitContext) 
     : ADAPTIVE_LARGE_DIFF_CONTEXT;
 }
 
+const GENERATED_DATA_BASENAMES = new Set([
+  'PUBLISH_GUIDE.md',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'bun.lock',
+  'bun.lockb',
+]);
+
+const GENERATED_DATA_EXTS = new Set(['.srt', '.snap']);
+
+function isGeneratedOrDataArtifact(relPath) {
+  const base = basename(relPath);
+  const ext = extname(relPath).toLowerCase();
+  return GENERATED_DATA_BASENAMES.has(base) || GENERATED_DATA_EXTS.has(ext);
+}
+
+function parseDiffGitPath(headerLine) {
+  const marker = ' b/';
+  const idx = headerLine.lastIndexOf(marker);
+
+  if (idx !== -1) {
+    let p = headerLine.slice(idx + marker.length).trim();
+
+    if (p.startsWith('"') && p.endsWith('"') && p.length >= 2) {
+      p = p.slice(1, -1);
+    }
+
+    return p;
+  }
+
+  return headerLine.slice('diff --git '.length).trim();
+}
+
+function buildDiffIndexEntries(annotatedDiff) {
+  const trimmed = annotatedDiff.trimEnd();
+
+  if (trimmed.length === 0) {
+    return [];
+  }
+
+  const lines = trimmed.split('\n');
+  const entries = [];
+  let current = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+
+    if (line.startsWith('diff --git ')) {
+      if (current) {
+        current.endOffset = i - 1;
+        entries.push(current);
+      }
+
+      current = {
+        file: parseDiffGitPath(line),
+        startOffset: i,
+        endOffset: i,
+        added: 0,
+        removed: 0,
+      };
+      continue;
+    }
+
+    if (!current) {
+      continue;
+    }
+
+    if (line.startsWith('+++ b/')) {
+      current.file = line.slice('+++ b/'.length).trim();
+    } else if (line.startsWith('-|-')) {
+      current.removed += 1;
+    } else {
+      const pipeIdx = line.indexOf('|+');
+
+      if (pipeIdx > 0 && isAsciiDigit(line.charCodeAt(0))) {
+        current.added += 1;
+      }
+    }
+  }
+
+  if (current) {
+    current.endOffset = lines.length - 1;
+    entries.push(current);
+  }
+
+  return entries;
+}
+
 function cmdReviewPackage(
   planArg,
   baseRef,
@@ -1674,8 +1810,10 @@ function cmdReviewPackage(
   const statOut = runGit(['diff', '--stat', `${baseFull}..${headFull}`], repoRoot).stdout;
   const diffOut = runGit(['diff', `-U${resolvedContext}`, `${baseFull}..${headFull}`], repoRoot).stdout;
   const annotatedDiff = annotateDiffWithLineNumbers(diffOut);
+  const trimmedDiff = annotatedDiff.trimEnd();
+  const diffEntries = buildDiffIndexEntries(trimmedDiff);
 
-  const pkgContent = [
+  const prefixBeforeIndex = [
     `# Review package: ${baseFull}..${headFull}`,
     '',
     '## Commits',
@@ -1684,10 +1822,44 @@ function cmdReviewPackage(
     '## Files changed',
     statOut.trimEnd(),
     '',
-    '## Diff (annotated with target-file line numbers: `<line>|+` added, `<line>| ` context, `-|-` removed)',
-    annotatedDiff.trimEnd(),
-    '',
-  ].join('\n');
+  ];
+
+  const diffHeading =
+    '## Diff (annotated with target-file line numbers: `<line>|+` added, `<line>| ` context, `-|-` removed)';
+
+  let pkgSections;
+
+  if (diffEntries.length > 0) {
+    const indexHeading = '## Diff Index (file -> diff line range)';
+    const placeholderSection = [
+      ...prefixBeforeIndex,
+      indexHeading,
+      ...diffEntries.map(() => '-'),
+      '',
+      diffHeading,
+    ];
+    const diffBaseLine = placeholderSection.join('\n').split('\n').length + 1;
+    const indexLines = diffEntries.map((entry) => {
+      const startLine = diffBaseLine + entry.startOffset;
+      const endLine = diffBaseLine + entry.endOffset;
+      const tag = isGeneratedOrDataArtifact(entry.file) ? ' [generated/data]' : '';
+      return `- \`${entry.file}\` (+${entry.added}/-${entry.removed})${tag}: L${startLine}-L${endLine}`;
+    });
+
+    pkgSections = [
+      ...prefixBeforeIndex,
+      indexHeading,
+      ...indexLines,
+      '',
+      diffHeading,
+      trimmedDiff,
+      '',
+    ];
+  } else {
+    pkgSections = [...prefixBeforeIndex, diffHeading, trimmedDiff, ''];
+  }
+
+  const pkgContent = pkgSections.join('\n');
 
   writeAtomic(outPath, pkgContent);
   const bytes = Buffer.byteLength(pkgContent, 'utf8');

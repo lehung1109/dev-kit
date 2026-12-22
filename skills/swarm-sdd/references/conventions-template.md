@@ -14,8 +14,8 @@ Keep the generated file compact (**~30–50 lines**) and grounded strictly in li
 - **Layout & naming:** <directory structure, file/symbol naming>
 - **Imports & boundaries:** <canonical import style, no pass-through barrels, alias conventions>
 - **Error handling & styling:** <error patterns, CSS/UI conventions, .editorconfig/formatter/linter rules>
-- **Available CLI / runtime tools:** <Python venv path & installed media/utility packages, Node/package manager, `ffmpeg`/system CLIs; note any common missing packages like `PIL` so workers avoid failed probes>
-- **Sandbox & elevated commands:** <Commands confirmed working inside sandbox vs commands requiring `BypassSandbox: true` (network, `rclone`, local TTS/GPU servers, `npx` downloads) — assign known host-elevated steps to coordinator so worker prompts never 60s-timeout; if sandbox denies `.git/index.lock` (detected in Setup or Task 1), switch to coordinator-owned commits (`sdd-ops.mjs commit-package`) for remaining tasks so workers leave clean verified edits on disk with exact `Files to stage` + `Commit message`>
+- **Available CLI / runtime tools:** <Python venv path & **verified** installed media/utility packages (only list packages confirmed via manifests/lockfiles or a quick 1-shot probe — never guess e.g. `PIL`/`Pillow`; note confirmed missing packages so workers avoid failed probes), Node/package manager, `ffmpeg`/system CLIs>
+- **Sandbox & elevated commands:** <Commands confirmed working inside sandbox vs commands requiring `BypassSandbox: true` (network, `rclone`, local TTS/GPU servers, `npx` downloads such as `npx seek2mp4` — verify whether a script shells out to `npx` over the network) — assign known host-elevated steps to coordinator so worker prompts never 60s-timeout; if sandbox denies `.git/index.lock` (detected in Setup or Task 1), switch to coordinator-owned commits (`sdd-ops.mjs commit-package`) for remaining tasks so workers leave clean verified edits on disk with exact `Files to stage` + `Commit message`>
 - **Test patterns:** <test runner, file naming, mocking/fixture conventions>
 
 ## Per-Task Fast Gates (run by every task implementer before DONE)

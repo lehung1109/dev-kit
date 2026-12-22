@@ -649,3 +649,127 @@ test('commit-package stages only scoped paths, commits, builds review-package in
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('setup resolves in-repo file:/// spec links and rejects external file:/// spec links', () => {
+  const repo = initTempRepo();
+  const outsideDir = mkdtempSync(join(tmpdir(), 'sdd-ops-uri-outside-'));
+
+  try {
+    mkdirSync(join(repo, 'docs', 'superpowers', 'specs'), { recursive: true });
+    mkdirSync(join(repo, 'docs', 'superpowers', 'plans'), { recursive: true });
+
+    const insideSpec = join(repo, 'docs', 'superpowers', 'specs', '2026-12-22-uri-design.md');
+    writeFileSync(
+      insideSpec,
+      ['# URI Spec', '', '## 1. Architecture', 'Details.', '', '## 2. Verification', 'Checks.', ''].join('\n'),
+      'utf8',
+    );
+    const outsideSpec = join(outsideDir, 'external-design.md');
+    writeFileSync(outsideSpec, '# External\n## Secret\nNope.\n', 'utf8');
+
+    const toFileUri = (absPath) => {
+      const posix = absPath.replaceAll('\\', '/');
+      return posix.startsWith('/') ? `file://${posix}` : `file:///${posix}`;
+    };
+
+    const planRel = 'docs/superpowers/plans/2026-12-22-uri-plan.md';
+    writeFileSync(
+      join(repo, planRel),
+      [
+        '# URI Plan',
+        '',
+        `**Spec:** [2026-12-22-uri-design.md](${toFileUri(insideSpec)})`,
+        '',
+        '### Task 1: Execute',
+        'Do work.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const res = runOps(['setup', planRel], repo);
+    assert.equal(res.status, 0, res.stderr);
+    const kv = parseKv(res.stdout);
+    assert.equal(kv.SPEC_PATH, 'docs/superpowers/specs/2026-12-22-uri-design.md');
+    assert.equal(kv.SPEC_LINES, '7');
+    assert.equal(kv.SPEC_CHUNKS, '1-7');
+    assert.equal(kv.SPEC_SECTIONS, '1. Architecture:3-5|2. Verification:6-7');
+
+    // External file:/// URI outside repo root must be rejected (no SPEC_PATH).
+    const extPlanRel = 'docs/superpowers/plans/2026-12-22-ext-uri.md';
+    writeFileSync(
+      join(repo, extPlanRel),
+      [
+        '# External URI Plan',
+        '',
+        `**Spec:** [external-design.md](${toFileUri(outsideSpec)})`,
+        '',
+        '### Task 1: Execute',
+        'Do work.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const extRes = runOps(['setup', extPlanRel], repo);
+    assert.equal(extRes.status, 0, extRes.stderr);
+    const extKv = parseKv(extRes.stdout);
+    assert.equal(extKv.SPEC_PATH, undefined);
+  } finally {
+    rmSync(outsideDir, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('review-package emits Diff Index with exact file line ranges and generated/data tags', () => {
+  const repo = initTempRepo();
+
+  try {
+    mkdirSync(join(repo, 'docs'), { recursive: true });
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    mkdirSync(join(repo, 'publishing', 'ep1', 'subtitles'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'plan.md'), '# Plan\n\n### Task 1: Multi-file\nWork.\n', 'utf8');
+    const setupKv = parseKv(runOps(['setup', 'docs/plan.md'], repo).stdout);
+    const baseSha = setupKv.HEAD;
+
+    writeFileSync(join(repo, 'src', 'core.ts'), 'export const x = 1;\nexport const y = 2;\n', 'utf8');
+    writeFileSync(join(repo, 'publishing', 'ep1', 'PUBLISH_GUIDE.md'), '# Guide\nLine 2\n', 'utf8');
+    writeFileSync(join(repo, 'publishing', 'ep1', 'subtitles', 'ep1.srt'), '1\n00:00:00,000 --> 00:00:01,000\nHi\n', 'utf8');
+    execFileSync('git', ['add', 'src/core.ts', 'publishing/ep1/PUBLISH_GUIDE.md', 'publishing/ep1/subtitles/ep1.srt'], {
+      cwd: repo,
+    });
+    execFileSync('git', ['commit', '-m', 'feat: add code and generated outputs'], { cwd: repo });
+
+    const pkgRes = runOps(['review-package', 'docs/plan.md', baseSha, 'HEAD'], repo);
+    assert.equal(pkgRes.status, 0, pkgRes.stderr);
+    const pkgKv = parseKv(pkgRes.stdout);
+    const diffLines = readFileSync(pkgKv.DIFF_PATH, 'utf8').trimEnd().split('\n');
+
+    assert.equal(Number(pkgKv.LINES), diffLines.length);
+    assert.ok(diffLines.includes('## Diff Index (file -> diff line range)'));
+
+    const indexEntries = diffLines.filter((l) => l.startsWith('- `') && l.includes(': L'));
+    assert.equal(indexEntries.length, 3);
+
+    for (const entry of indexEntries) {
+      const m = entry.match(/^- `([^`]+)` \(\+\d+\/-\d+\)( \[generated\/data\])?: L(\d+)-L(\d+)$/);
+      assert.ok(m, `Unexpected index format: ${entry}`);
+      const [, relFile, tag, startStr, endStr] = m;
+      const start = Number(startStr);
+      const end = Number(endStr);
+      assert.ok(start >= 1 && end >= start && end <= diffLines.length);
+      assert.ok(
+        diffLines[start - 1].startsWith(`diff --git a/${relFile} b/${relFile}`),
+        `Line ${start} did not match diff header for ${relFile}: ${diffLines[start - 1]}`,
+      );
+
+      if (relFile.endsWith('.srt') || relFile.endsWith('PUBLISH_GUIDE.md')) {
+        assert.equal(tag, ' [generated/data]');
+      } else {
+        assert.equal(tag, undefined);
+      }
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
