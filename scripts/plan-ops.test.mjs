@@ -121,16 +121,22 @@ test('setup preserves .tsx/.jsx extensions without truncation, extracts symbols,
     ]);
 
     const indexText = readFileSync(join(scratch, 'repo-index.txt'), 'utf8');
-    // Crucial regression guard: .tsx files MUST NOT be truncated to .ts
-    assert.ok(indexText.includes('true | 5 | src/app/page.tsx'), indexText);
+    // Crucial regression guard: .tsx files MUST NOT be truncated to .ts, and Bytes column is present
+    assert.ok(indexText.includes('Exists | Lines | Bytes | Path'), indexText);
+    assert.ok(indexText.includes('true | 5 | 101 | src/app/page.tsx'), indexText);
     assert.ok(indexText.includes('  L1: export const dynamic = "force-dynamic";'), indexText);
-    assert.ok(indexText.includes('true | 2 | src/components/tabs/TodayTab.tsx'), indexText);
+    assert.ok(indexText.includes('true | 2 | 90 | src/components/tabs/TodayTab.tsx'), indexText);
     assert.ok(indexText.includes('  L1: export interface TodayTabProps { now: Date; }'), indexText);
-    assert.ok(indexText.includes('true | 1 | src/lib/pregnancy.ts'), indexText);
-    assert.ok(indexText.includes('true | 3 | SETUP.md'), indexText);
-    assert.ok(indexText.includes('false | 0 | supabase/migrations/004_demo.sql'), indexText);
+    assert.ok(indexText.includes('true | 1 | 54 | src/lib/pregnancy.ts'), indexText);
+    assert.ok(indexText.includes('true | 3 | 16 | SETUP.md'), indexText);
+    assert.ok(indexText.includes('false | 0 | 0 | supabase/migrations/004_demo.sql'), indexText);
     assert.ok(!indexText.includes('src/app/page.ts\n'), 'Must not emit truncated .ts entry for .tsx file');
     assert.ok(!indexText.includes('src/fake/ignored.tsx'), 'Must ignore fenced paths');
+    assert.deepEqual(kv.REPO_RULES_REFERENCED.split(','), [
+      '.agents/rules/custom.md',
+      'AGENTS.md',
+    ]);
+    assert.deepEqual(kv.REPO_RULES_OTHER.split(','), ['.agents/skills/local-skill/SKILL.md']);
 
     // Plan and Spec Line Maps must contain exact line numbers
     assert.ok(indexText.includes('## Plan Line Map (docs/superpowers/plans/2026-12-22-demo.md)'), indexText);
@@ -312,6 +318,100 @@ test('diff switches to --stat when exceeding inline byte limit and baseline repo
     const baseKv = parseKv(baseRes.stdout);
     assert.equal(baseKv.MERGED_EXISTS, 'true');
     assert.equal(baseKv.MERGED_LINES, '5');
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('setup resolves file:/// spec links, uses 2-pass fair symbol budgeting without Python private helpers, deduplicates shorthand skills, and diff checks --fix-report', () => {
+  const repo = initTempRepo();
+  const scratch = mkdtempSync(join(tmpdir(), 'plan-ops-scratch-'));
+
+  try {
+    mkdirSync(join(repo, 'docs', 'superpowers', 'plans'), { recursive: true });
+    mkdirSync(join(repo, 'docs', 'superpowers', 'specs'), { recursive: true });
+    mkdirSync(join(repo, '.agents', 'skills', 'used-skill'), { recursive: true });
+    mkdirSync(join(repo, '.agents', 'skills', 'unused-skill'), { recursive: true });
+    mkdirSync(join(repo, 'scripts'), { recursive: true });
+    mkdirSync(join(repo, 'video_studio', 'src'), { recursive: true });
+
+    writeFileSync(join(repo, 'AGENTS.md'), '# Agents\n', 'utf8');
+    writeFileSync(join(repo, '.agents', 'skills', 'used-skill', 'SKILL.md'), '# Used skill\n', 'utf8');
+    writeFileSync(join(repo, '.agents', 'skills', 'unused-skill', 'SKILL.md'), '# Unused skill\n', 'utf8');
+
+    // Create 6 large Python scripts with many private helpers + public functions that previously starved later TS files.
+    const pyBody = [
+      ...Array.from({ length: 25 }, (_, i) => `def _private_helper_${i}():\n    return ${i}\n`),
+      ...Array.from({ length: 18 }, (_, i) => `def public_fn_${i}():\n    return ${i}\n`),
+    ].join('\n');
+
+    for (let k = 1; k <= 6; k += 1) {
+      writeFileSync(join(repo, 'scripts', `script_${k}.py`), pyBody, 'utf8');
+    }
+
+    writeFileSync(
+      join(repo, 'video_studio', 'src', 'types.ts'),
+      'export interface TimelineData { scenes: string[]; }\nexport type SceneId = string;\n',
+      'utf8',
+    );
+
+    const specAbs = join(repo, 'docs', 'superpowers', 'specs', '2026-12-22-uri-design.md');
+    writeFileSync(specAbs, '# URI Spec\n\n## 1. Scope\nDetails.\n', 'utf8');
+
+    const specPosix = specAbs.replaceAll('\\', '/');
+    const specFileUri = specPosix.startsWith('/') ? `file://${specPosix}` : `file:///${specPosix}`;
+
+    const planRel = 'docs/superpowers/plans/2026-12-22-uri.md';
+    writeFileSync(
+      join(repo, planRel),
+      [
+        '# URI Plan',
+        '',
+        `**Spec:** [2026-12-22-uri-design.md](${specFileUri})`,
+        '',
+        '### Task 1: Check files',
+        '- Update `.agents/skills/used-skill/SKILL.md` (shorthand `used-skill/SKILL.md`).',
+        '- Inspect `scripts/script_1.py`, `scripts/script_2.py`, `scripts/script_3.py`, `scripts/script_4.py`, `scripts/script_5.py`, `scripts/script_6.py`.',
+        '- Verify `video_studio/src/types.ts`.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const setupRes = runOps(['setup', planRel, scratch], repo);
+    assert.equal(setupRes.status, 0, setupRes.stderr);
+    const kv = parseKv(setupRes.stdout);
+
+    assert.equal(kv.SPEC_PATH, 'docs/superpowers/specs/2026-12-22-uri-design.md');
+    assert.deepEqual(kv.REPO_RULES_REFERENCED.split(','), [
+      '.agents/skills/used-skill/SKILL.md',
+      'AGENTS.md',
+    ]);
+    assert.deepEqual(kv.REPO_RULES_OTHER.split(','), ['.agents/skills/unused-skill/SKILL.md']);
+
+    const indexText = readFileSync(join(scratch, 'repo-index.txt'), 'utf8');
+    // Late-alphabet TypeScript file and its exports MUST be present despite 6 large Python scripts before it.
+    assert.ok(indexText.includes('video_studio/src/types.ts'), indexText);
+    assert.ok(indexText.includes('  L1: export interface TimelineData { scenes: string[]; }'), indexText);
+    // Private Python helpers must be excluded.
+    assert.ok(!indexText.includes('_private_helper_0'), indexText);
+    assert.ok(indexText.includes('def public_fn_0():'), indexText);
+    // Shorthand skill path must not appear as a false missing file.
+    assert.ok(!indexText.includes('false | 0 | 0 | used-skill/SKILL.md'), indexText);
+
+    // Check --fix-report presence/absence detection in diff.
+    const missingReport = join(scratch, 'iter-1-fix-report.md');
+    const diffMissing = runOps(['diff', planRel, scratch, '--iter', '1', '--fix-report', missingReport], repo);
+    assert.equal(diffMissing.status, 0, diffMissing.stderr);
+    assert.equal(parseKv(diffMissing.stdout).FIX_REPORT_EXISTS, 'false');
+
+    writeFileSync(missingReport, '# Fix Report\nFixed: 1\n', 'utf8');
+    const diffPresent = runOps(['diff', planRel, scratch, '--iter', '1', '--fix-report', missingReport], repo);
+    assert.equal(diffPresent.status, 0, diffPresent.stderr);
+    const presentKv = parseKv(diffPresent.stdout);
+    assert.equal(presentKv.FIX_REPORT_EXISTS, 'true');
+    assert.equal(presentKv.FIX_REPORT_LINES, '2');
   } finally {
     rmSync(scratch, { recursive: true, force: true });
     rmSync(repo, { recursive: true, force: true });

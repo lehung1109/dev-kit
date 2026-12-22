@@ -23,7 +23,8 @@ const DEFAULT_CHUNK_MAX_LINES = 800;
 const DEFAULT_CHUNK_MAX_BYTES = 40960;
 const INLINE_DIFF_MAX_LINES = 180;
 const INLINE_DIFF_MAX_BYTES = 12000;
-const REPO_INDEX_MAX_FILE_LINES = 150;
+const REPO_INDEX_MAX_FILE_LINES = 180;
+const REPO_INDEX_MAX_SYMBOLS_PER_FILE = 12;
 const REPO_INDEX_MAX_TOC_LINES = 70;
 
 const BINARY_EXTENSIONS = new Set([
@@ -277,6 +278,51 @@ function stripTrailingLineRange(token) {
   return hasDigit ? token.slice(0, colonIdx) : token;
 }
 
+function isWindowsDrivePath(value) {
+  return (
+    value.length >= 3 &&
+    value[1] === ':' &&
+    value[2] === '/' &&
+    ((value[0] >= 'a' && value[0] <= 'z') || (value[0] >= 'A' && value[0] <= 'Z'))
+  );
+}
+
+function parseFileUri(raw) {
+  if (!raw.toLowerCase().startsWith('file://')) {
+    return null;
+  }
+
+  let rest = raw.slice('file://'.length);
+
+  if (rest.toLowerCase().startsWith('localhost/')) {
+    rest = rest.slice('localhost'.length);
+  }
+
+  let decoded = rest;
+
+  try {
+    decoded = decodeURIComponent(rest);
+  } catch {
+    decoded = rest;
+  }
+
+  // Strip leading slash before Windows drive letters (e.g., file:///f:/projects/... -> f:/projects/...)
+  if (
+    decoded.length >= 3 &&
+    decoded[0] === '/' &&
+    decoded[2] === ':' &&
+    ((decoded[1] >= 'a' && decoded[1] <= 'z') || (decoded[1] >= 'A' && decoded[1] <= 'Z'))
+  ) {
+    decoded = decoded.slice(1);
+  }
+
+  const hashIdx = decoded.indexOf('#');
+  const withoutAnchor = hashIdx > 0 ? decoded.slice(0, hashIdx) : decoded;
+  const normalized = stripTrailingLineRange(withoutAnchor.replaceAll('\\', '/'));
+
+  return normalized.length > 0 ? normalized : null;
+}
+
 function cleanPathToken(rawToken) {
   let token = rawToken.trim();
 
@@ -286,6 +332,21 @@ function cleanPathToken(rawToken) {
 
   while (token.length > 0 && ')]"\'>,.;'.includes(token[token.length - 1])) {
     token = token.slice(0, -1);
+  }
+
+  const fileUriPath = parseFileUri(token);
+
+  if (fileUriPath) {
+    if (
+      fileUriPath.length > 260 ||
+      fileUriPath.includes('*') ||
+      fileUriPath.includes('<') ||
+      fileUriPath.includes('>')
+    ) {
+      return null;
+    }
+
+    return fileUriPath;
   }
 
   if (
@@ -384,20 +445,22 @@ function resolveCandidateRepoFile(rawToken, repoRoot, posixRoot, rootPrefix, bas
     return null;
   }
 
+  const isAbsPath = isAbsolute(cleaned) || isWindowsDrivePath(cleaned);
   const isParentRelative = cleaned.startsWith('../');
 
-  if (cleaned.includes('..') && (!baseDir || !isParentRelative)) {
+  if (!isAbsPath && cleaned.includes('..') && (!baseDir || !isParentRelative)) {
     return null;
   }
 
   const stripped = cleaned.startsWith('./') ? cleaned.slice(2) : cleaned;
 
-  if (!stripped.includes('/') && !KNOWN_ROOT_FILES.has(stripped)) {
+  if (!isAbsPath && !stripped.includes('/') && !KNOWN_ROOT_FILES.has(stripped)) {
     return null;
   }
 
-  const candidateAbs =
-    baseDir && (isParentRelative || cleaned.startsWith('./'))
+  const candidateAbs = isAbsPath
+    ? resolve(cleaned)
+    : baseDir && (isParentRelative || cleaned.startsWith('./'))
       ? resolve(baseDir, cleaned)
       : resolve(repoRoot, stripped);
 
@@ -433,7 +496,13 @@ function resolveCandidateRepoFile(rawToken, repoRoot, posixRoot, rootPrefix, bas
 function looksLikePlannedMissingRepoPath(rawToken) {
   const cleaned = cleanPathToken(rawToken);
 
-  if (!cleaned || cleaned.includes('..')) {
+  if (
+    !cleaned ||
+    cleaned.includes('..') ||
+    isAbsolute(cleaned) ||
+    cleaned.startsWith('/') ||
+    isWindowsDrivePath(cleaned)
+  ) {
     return null;
   }
 
@@ -588,6 +657,43 @@ function discoverRepoRules(repoRoot) {
   return Array.from(found).sort();
 }
 
+function partitionRepoRules(repoRules, planText, specText) {
+  const corpus = `${planText}\n${specText || ''}`.toLowerCase();
+  const referenced = [];
+  const other = [];
+
+  for (const rel of repoRules) {
+    const lower = rel.toLowerCase();
+    const isSkillEntry =
+      (lower.startsWith('.agents/skills/') || lower.startsWith('.github/skills/')) &&
+      lower.endsWith('/skill.md');
+
+    if (!isSkillEntry) {
+      referenced.push(rel);
+      continue;
+    }
+
+    const parts = lower.split('/');
+    const skillName = parts.length >= 3 ? parts[2] : '';
+
+    if (corpus.includes(lower) || (skillName.length > 0 && corpus.includes(skillName))) {
+      referenced.push(rel);
+    } else {
+      other.push(rel);
+    }
+  }
+
+  return { referenced, other };
+}
+
+function isPrivatePythonSymbol(relPosix, line) {
+  if (!relPosix.toLowerCase().endsWith('.py')) {
+    return false;
+  }
+
+  return line.startsWith('def _') || line.startsWith('async def _');
+}
+
 function extractHeadingLineMap(text, { includeStepBullets = false, maxEntries = 45 } = {}) {
   const rawLines = text.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
   const fence = { in: false, ch: '', len: 0 };
@@ -674,23 +780,32 @@ function buildRepoIndex(planText, planRelPosix, specInfo, repoRoot) {
     }
   }
 
+  // Drop shorthand missing entries that are suffixes of already-resolved existing files
+  // (e.g., `keyframe-visual-review/SKILL.md` when `.agents/skills/keyframe-visual-review/SKILL.md` exists).
+  const existingLowers = Array.from(existingFiles.keys());
+  const filteredMissing = Array.from(missingFiles).filter((rel) => {
+    const lower = rel.toLowerCase();
+
+    if (existingFiles.has(lower)) {
+      return false;
+    }
+
+    const suffix = `/${lower}`;
+    return !existingLowers.some((ex) => ex.endsWith(suffix));
+  });
+
   // Merge existing and missing entries sorted by path.
   const allEntries = [
     ...Array.from(existingFiles.values()).map((item) => ({ exists: true, relPosix: item.relPosix, absPath: item.absPath })),
-    ...Array.from(missingFiles)
-      .filter((rel) => !existingFiles.has(rel.toLowerCase()))
-      .map((relPosix) => ({ exists: false, relPosix, absPath: null })),
+    ...filteredMissing.map((relPosix) => ({ exists: false, relPosix, absPath: null })),
   ].sort((a, b) => a.relPosix.localeCompare(b.relPosix));
 
-  const outLines = ['Exists | Lines | Path'];
+  // Pass 1: collect file metadata and public top-level symbols for every referenced file.
+  const records = [];
 
   for (const entry of allEntries) {
-    if (outLines.length >= REPO_INDEX_MAX_FILE_LINES) {
-      break;
-    }
-
     if (!entry.exists) {
-      outLines.push(`false | 0 | ${entry.relPosix}`);
+      records.push({ exists: false, lines: 0, bytes: 0, relPosix: entry.relPosix, symbols: [] });
       continue;
     }
 
@@ -702,26 +817,64 @@ function buildRepoIndex(planText, planRelPosix, specInfo, repoRoot) {
 
     const lines = text.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
     const exactCount = countExactLines(text);
-    outLines.push(`true | ${exactCount} | ${entry.relPosix}`);
+    const bytes = Buffer.byteLength(text, 'utf8');
+    const symbols = [];
 
     if (CODE_SYMBOL_EXTENSIONS.has(extname(entry.relPosix).toLowerCase())) {
       for (let i = 0; i < lines.length; i += 1) {
-        if (outLines.length >= REPO_INDEX_MAX_FILE_LINES) {
-          break;
-        }
-
         const line = lines[i];
+
+        if (isPrivatePythonSymbol(entry.relPosix, line)) {
+          continue;
+        }
 
         if (SYMBOL_PREFIXES.some((prefix) => line.startsWith(prefix))) {
           const trimmed = line.trim();
           const clipped = trimmed.length > 120 ? `${trimmed.slice(0, 117)}...` : trimmed;
-          outLines.push(`  L${i + 1}: ${clipped}`);
+          symbols.push(`  L${i + 1}: ${clipped}`);
         }
       }
+    }
+
+    records.push({ exists: true, lines: exactCount, bytes, relPosix: entry.relPosix, symbols });
+  }
+
+  // Pass 2: always emit every file row first, then allocate remaining symbol budget fairly
+  // across all code files via round-robin so early scripts never starve later modules.
+  const takeCounts = new Array(records.length).fill(0);
+  let symbolBudget = Math.max(0, REPO_INDEX_MAX_FILE_LINES - 1 - records.length);
+
+  while (symbolBudget > 0) {
+    let progressed = false;
+
+    for (let i = 0; i < records.length && symbolBudget > 0; i += 1) {
+      const cap = Math.min(records[i].symbols.length, REPO_INDEX_MAX_SYMBOLS_PER_FILE);
+
+      if (takeCounts[i] < cap) {
+        takeCounts[i] += 1;
+        symbolBudget -= 1;
+        progressed = true;
+      }
+    }
+
+    if (!progressed) {
+      break;
+    }
+  }
+
+  const outLines = ['Exists | Lines | Bytes | Path'];
+
+  for (let i = 0; i < records.length; i += 1) {
+    const rec = records[i];
+    outLines.push(`${rec.exists} | ${rec.lines} | ${rec.bytes} | ${rec.relPosix}`);
+
+    for (let s = 0; s < takeCounts[i]; s += 1) {
+      outLines.push(rec.symbols[s]);
     }
   }
 
   // Append compact Plan & Spec Heading Line-Map so reviewers and triage cite exact line numbers without grep turns.
+  const fileBlockEnd = outLines.length;
   const planToc = extractHeadingLineMap(planText, { includeStepBullets: true, maxEntries: 50 });
 
   if (planToc.length > 0) {
@@ -729,7 +882,7 @@ function buildRepoIndex(planText, planRelPosix, specInfo, repoRoot) {
     outLines.push(`## Plan Line Map (${planRelPosix})`);
 
     for (const item of planToc) {
-      if (outLines.length >= REPO_INDEX_MAX_FILE_LINES + REPO_INDEX_MAX_TOC_LINES) {
+      if (outLines.length >= fileBlockEnd + REPO_INDEX_MAX_TOC_LINES) {
         break;
       }
 
@@ -745,7 +898,7 @@ function buildRepoIndex(planText, planRelPosix, specInfo, repoRoot) {
       outLines.push(`## Spec Line Map (${specInfo.relPosix})`);
 
       for (const item of specToc) {
-        if (outLines.length >= REPO_INDEX_MAX_FILE_LINES + REPO_INDEX_MAX_TOC_LINES + 25) {
+        if (outLines.length >= fileBlockEnd + REPO_INDEX_MAX_TOC_LINES + 25) {
           break;
         }
 
@@ -1045,6 +1198,11 @@ function cmdSetup(args) {
   }
 
   const repoRules = discoverRepoRules(repoRoot);
+  const { referenced: referencedRules, other: otherRules } = partitionRepoRules(
+    repoRules,
+    planText,
+    specInfo ? specInfo.text : '',
+  );
   const indexContent = buildRepoIndex(planText, planRelPosix, specInfo, repoRoot);
   const repoIndexPath = join(scratchDir, 'repo-index.txt');
   writeFileSync(repoIndexPath, indexContent, 'utf8');
@@ -1073,6 +1231,8 @@ function cmdSetup(args) {
   }
 
   process.stdout.write(`REPO_RULES=${repoRules.join(',')}\n`);
+  process.stdout.write(`REPO_RULES_REFERENCED=${referencedRules.join(',')}\n`);
+  process.stdout.write(`REPO_RULES_OTHER=${otherRules.join(',')}\n`);
   process.stdout.write(`REPO_INDEX_PATH=${toPosixPath(repoIndexPath)}\n`);
   process.stdout.write(`REPO_INDEX_LINES=${repoIndexLines}\n`);
   process.stdout.write(`REPO_INDEX_BYTES=${repoIndexBytes}\n`);
@@ -1216,11 +1376,15 @@ function cmdBaseline(args) {
 
 function cmdDiff(args) {
   let iter = null;
+  let fixReportPath = null;
   const positional = [];
 
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === '--iter' && i + 1 < args.length) {
       iter = Number(args[i + 1]);
+      i += 1;
+    } else if (args[i] === '--fix-report' && i + 1 < args.length) {
+      fixReportPath = args[i + 1];
       i += 1;
     } else {
       positional.push(args[i]);
@@ -1228,7 +1392,7 @@ function cmdDiff(args) {
   }
 
   if (positional.length < 2 || !Number.isInteger(iter) || iter < 1) {
-    fail('Usage: plan-ops.mjs diff <plan-path> <scratch-dir> --iter <N>', 2);
+    fail('Usage: plan-ops.mjs diff <plan-path> <scratch-dir> --iter <N> [--fix-report <path>]', 2);
   }
 
   const cwd = process.cwd();
@@ -1281,6 +1445,20 @@ function cmdDiff(args) {
   process.stdout.write(`DIFF_BYTES=${diffBytes}\n`);
   process.stdout.write(`DIFF_CHUNKS=${diffChunks}\n`);
   process.stdout.write(`NEXT_BEFORE_SNAPSHOT=${toPosixPath(nextBeforePath)}\n`);
+
+  if (fixReportPath) {
+    const reportAbs = isAbsolute(fixReportPath) ? resolve(fixReportPath) : resolve(cwd, fixReportPath);
+
+    if (existsSync(reportAbs) && statSync(reportAbs).isFile()) {
+      const reportText = readFileSync(reportAbs, 'utf8');
+      process.stdout.write('FIX_REPORT_EXISTS=true\n');
+      process.stdout.write(`FIX_REPORT_LINES=${countExactLines(reportText)}\n`);
+      process.stdout.write(`FIX_REPORT_BYTES=${Buffer.byteLength(reportText, 'utf8')}\n`);
+    } else {
+      process.stdout.write('FIX_REPORT_EXISTS=false\n');
+    }
+  }
+
   printGitStatusBlock(baseline);
 
   if (diffLines <= INLINE_DIFF_MAX_LINES && diffBytes <= INLINE_DIFF_MAX_BYTES) {
