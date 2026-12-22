@@ -2,16 +2,17 @@
 name: review-fix-plan
 description: >-
   Manual slash command only (never auto-invoke). Iterative plan review,
-  independent triage Evidence Gate, and auto-fix loop via swarm (4-lens fresh
-  parallel review on Iteration 1; selectively resuming live failed or
-  fixer-impacted lenses on Iteration 2 with the read-only plan diff for
-  same-conversation KV cache reuse, resetting to fresh cold-start reviewers on
-  Iteration 3+ or after Neon High escalation) until zero post-triage
-  Critical/Important issues remain. Pins Gemini 4 Neon (High) for reviewers and
-  escalated fixers, Gemini Helium (High) for triage and plan fixers, and Gemini
-  Helium (Low, else Gemini Helium) for an opt-in stall monitor (disabled by
-  default; coordinator pairs swarm_wait with a cancelling schedule safety
-  timer).
+  independent triage Evidence Gate, and auto-fix loop via swarm backed by the
+  cross-platform Node helper `scripts/plan-ops.mjs` (4-lens fresh parallel
+  review on Iteration 1; selectively resuming live failed or fixer-impacted
+  lenses on Iteration 2 with the read-only plan diff for same-conversation KV
+  cache reuse, resetting to fresh cold-start reviewers on Iteration 3+ or after
+  Neon High escalation) until zero post-triage Critical/Important issues
+  remain. Pins Gemini 4 Neon (High) for reviewers and escalated fixers, Gemini
+  Helium (High) for triage and plan fixers (and optional lean coordinator
+  sessions), and Gemini Helium (Low, else Gemini Helium) for an opt-in stall
+  monitor (disabled by default; coordinator pairs swarm_wait with a cancelling
+  schedule safety timer).
 disable-model-invocation: true
 ---
 
@@ -30,11 +31,16 @@ Use any file path in `$ARGUMENTS` as the target document and apply any focus ins
 1. Identify the target plan (and linked spec, if any): use `$ARGUMENTS`, else the active session plan (e.g., `docs/superpowers/plans/`). If unclear, ask before starting.
 2. **Session hygiene guard (before Setup or any `swarm` call):** If invoked inside an existing conversation with substantial prior history (e.g., brainstorming, planning, or prior review/swarm turns) and `$ARGUMENTS` omits `--in-place`, pause before calling `swarm`: warn in 1–2 lines about coordinator context carry-over and the prefix cache miss on the first `swarm add`, and ask whether to proceed in-place or run `/compact` / a fresh session with `/dev-kit:review-fix-plan <target-plan-path>`. Otherwise proceed immediately.
 3. Note active **repo-local** rules/skills on disk (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.github/*instructions*.md`, `.agents/rules/*.md`, `.github/instructions/*.md`, plus top-level `<skill-dir>/SKILL.md` entrypoints at depth 2 under `.agents/skills/` and `.github/skills/` — never recursively dump deep reference subtrees) by path, **excluding** globally injected plugin rules (e.g., `dev-kit/rules/AGENTS.md`) already present in `<user_rules>`.
-4. Resolve **absolute paths** to this skill's reference files so workers read them directly without board pastes:
+4. Resolve **absolute paths** to this skill's helper script and reference files so coordinator and workers use them directly without board pastes or hand-written shell regexes:
+   - `<scripts>/plan-ops.mjs` ([scripts/plan-ops.mjs](scripts/plan-ops.mjs))
    - `<refs>/reviewer-rubric.md` ([references/reviewer-rubric.md](references/reviewer-rubric.md))
    - `<refs>/triage-protocol.md` ([references/triage-protocol.md](references/triage-protocol.md))
    - `<refs>/fixer-protocol.md` ([references/fixer-protocol.md](references/fixer-protocol.md))
-5. **Lean batched Setup (before the first `swarm add`):** Because the first `swarm add` injects board tools on the next wakeup (rebuilding the prompt prefix once), keep Setup minimal. In one turn, run a single command that creates `<appDataDir>/brain/<conversation-id>/scratch/review-fix-plan/`, snapshots `<target-plan>` to `<scratch>/iter-1-plan-before.md`, lists existing **repo-local** rule paths and top-level skill `SKILL.md` entrypoints (guarding optional directories like `.github` with `if (Test-Path ...)` so missing paths never return exit code `1`), prints **exact line counts AND byte sizes** (`PlanLines`, `PlanBytes`, plus auto-detecting any linked spec path in the plan's first ~35 lines to print `SpecLines` and `SpecBytes` in the same command — use `(Get-Content <f>).Count` and `(Get-Item <f>).Length`, never `Measure-Object -Line`), generates a strictly neutral, fact-only `<scratch>/repo-index.txt` (extracting repo-relative file paths mentioned in `<target-plan>` and writing only `Exists | Lines | Path` plus `^export ` / `^(?:async )?def ` / `^class ` symbol lines for existing target code files, capped at `<= 150` lines, printing only `RepoIndexLines=<N> RepoIndexBytes=<B>` to stdout — never its body), and captures the Iteration 1 baseline (`git status --porcelain`, `git rev-parse HEAD`, target plan SHA-256); read only plan lines ~1–35 in parallel if needed to confirm metadata/focus. **Do NOT** preload full plan/spec bodies, `<scratch>/repo-index.txt`, repo rule files, or `<refs>/*.md` into the coordinator.
+5. **Lean batched Setup (before the first `swarm add`):** Because the first `swarm add` injects board tools on the next wakeup (rebuilding the prompt prefix once), keep Setup minimal. On Turn 1 read **only** `SKILL.md` first — **do NOT** preload full plan/spec bodies, `<scratch>/repo-index.txt`, repo rule files, or `<refs>/*.md` into the coordinator. In one Setup turn, run:
+   ```text
+   node "<scripts>/plan-ops.mjs" setup "<target-plan>" "<scratch>"
+   ```
+   (pass `--spec "<spec-path>"` only if overriding auto-detection). This single cross-platform command creates `<appDataDir>/brain/<conversation-id>/scratch/review-fix-plan/`, snapshots `<target-plan>` to `<scratch>/iter-1-plan-before.md`, auto-detects any linked spec, discovers **repo-local** rule/skill `SKILL.md` entrypoints (`REPO_RULES`), writes a strictly neutral, fact-only `<scratch>/repo-index.txt` (exact `Exists | Lines | Path` preserving full `.tsx`/`.jsx` extensions, top-level symbols, plus a compact **Plan & Spec Heading Line-Map** so reviewers and triage cite exact line numbers without grep turns), and prints `PLAN_LINES`/`PLAN_BYTES`/`PLAN_CHUNKS`, `SPEC_*`, `REPO_INDEX_*`, `HEAD`, `PLAN_SHA256`, and `GIT_STATUS_*`. Read only plan lines ~1–35 in parallel if needed to confirm metadata/focus.
 
 ## Swarm Activation & Strict Model Pinning
 
@@ -50,6 +56,8 @@ Use any file path in `$ARGUMENTS` as the target document and apply any focus ins
 | Triage & Evidence Gate adjudicator | `triage-i<N>` | **Gemini Helium (High)** (fallback **Gemini Helium**) |
 | Iteration plan fixer (initial pass) | `fixer-i<N>` | **Gemini Helium (High)** (fallback **Gemini Helium**) |
 | Escalated fixer (rejected `Critical`/`Important` FP, or persistence after 1 Helium attempt) | `fixer-i<N>-esc` | **Gemini 4 Neon (High)** |
+
+*(Note: The coordinator itself only dispatches briefs, runs `plan-ops.mjs`, and performs disk spot-checks, so users can safely run the coordinator session on **Gemini Helium (High)** to save Neon High quota while all reviewers and escalated fixers stay strictly pinned to **Gemini 4 Neon (High)**.)*
 
 - **Non-negotiable rules:**
   - Always pass `model` and `workspace: "inherit"` explicitly on every `swarm` `action: "add"` (never `share`/`branch`, which isolate edits and delete on `kill`). Map effort-tier variants only if omitted by `swarm models`: **Gemini 4 Neon (High)** → **Gemini 4 Neon**; **Gemini Helium (Low)**/**Gemini Helium (High)** → **Gemini Helium**.
@@ -75,23 +83,20 @@ Repeat up to **10 iterations** (unless overridden in `$ARGUMENTS`). Initialize b
      2. Confirmation `HEAD` is unchanged ("verify every modified/impacted section in `iter-1-plan.diff` and check for regressions in your lens scope; do not re-read unchanged repo source files or re-run baseline commands already verified on this `HEAD`").
      3. Output `<scratch>/iter-2-lens-<x>.md`, read-only/ignore-board/no-helpers rules, and 1-line completion notice (`post_message` + `swarm_wait` in same turn).
    - **Fresh-eyes reset / fallback:** On `N >= 3`, `last_iter_escalated`, `HEAD` changed, `iter-1-plan.diff > 400 lines`, or unavailable/unresponsive worker, kill stale `rev-*-lens-<x>` and spawn fresh `rev-i<N>-lens-<x>` (**Gemini 4 Neon (High)**, never spawning `retired_lenses`) with `<scratch>/iter-<N-1>-plan.diff` plus the standard cold-start brief.
-3. **Lifecycle & baseline check:** Verify `git status --porcelain` and target plan hash still match baseline (revert unintended mutations and note violation). Keep `rev-i1-lens-a..d` in `waiting` ($0 idle) after Iter 1 until Step 2/3 decides Iter 2 needs (or kill immediately on fast-path `0/0`). On `N >= 2`, kill all active reviewers immediately after Step 1.
+3. **Lifecycle & baseline check:** Run `node "<scripts>/plan-ops.mjs" baseline "<target-plan>" "<scratch>" --iter <N> --lenses <active-comma-list>` (adding `--check-fastpath` when all active notices report `Critical: 0, Important: 0`) to verify `HEAD`, `PLAN_SHA256`, and `GIT_STATUS_*` still match baseline (revert unintended mutations and note violation). Keep `rev-i1-lens-a..d` in `waiting` (\$0 idle) after Iter 1 until Step 2/3 decides Iter 2 needs (or kill immediately on fast-path `0/0`). On `N >= 2`, kill all active reviewers immediately after Step 1.
 
 ### Step 1.5: Independent Triage & Evidence Gate (Gemini Helium (High))
 
 1. **Fast-path skip (with disk fallback):**
    - Inspect 1-line notices for `active_lenses` of Iteration `N` (retired lenses have no `iter-<N>-lens-<x>.md`).
-   - If all active notices report `Critical: 0` AND `Important: 0`, verify on disk that every active lens scratch file exists and truly contains zero `Critical`/`Important` findings:
-     - When all active notices **also** report `Medium: 0` AND `Minor: 0`, verify file existence and canonical zero-finding lines (`- **Severity Summary:** Critical: 0, Important: 0, Medium: 0, Minor: 0` + `None.` under `## Findings`) inside the same `git status` baseline check command (no need to `read_file` all 4 reports when there are no `Accepted Remaining Notes` to extract).
-     - When any active notice reports `Medium > 0` or `Minor > 0`, batch `read_file` on those reports in that same turn alongside `git status` (or print only `Severity Summary` + `## Medium`/`## Minor`/`## Findings`, skipping `Resolution Verification`, so stdout never truncates) to verify `0/0` and capture `Accepted Remaining Notes` in 1 turn.
-   - If verified: skip `triage-i<N>`, log `triage skipped (fast-path 0/0)`, kill any live `rev-*-lens-*` workers, and proceed to **Step 2**.
-   - If any notice is malformed, any active file is missing, or any file actually contains `Critical`/`Important`, fall back to spawning `triage-i<N>`.
+   - If all active notices report `Critical: 0` AND `Important: 0`, verify on disk via `node "<scripts>/plan-ops.mjs" baseline "<target-plan>" "<scratch>" --iter <N> --lenses <active-comma-list> --check-fastpath` in the same baseline turn (no need to `read_file` any clean lens reports: when `FASTPATH_0_0=true` and `FASTPATH_ALL_ZERO=false`, `plan-ops.mjs` prints `FASTPATH_NOTES_START..END` with the exact `Medium`/`Minor` findings for `Accepted Remaining Notes` in that same turn).
+   - If `FASTPATH_0_0=true`: skip `triage-i<N>`, log `triage skipped (fast-path 0/0)`, kill any live `rev-*-lens-*` workers, and proceed to **Step 2**.
+   - If any notice is malformed or `FASTPATH_0_0=false`, fall back to spawning `triage-i<N>`.
 2. **Spawn `triage-i<N>`:**
    - Whenever the fast path does not apply (even when only 1 active lens ran), do **not** read raw active lens files in the coordinator; use only their 1-line notices for the raw breakdown (noting retired lenses).
-   - Spawn fresh `triage-i<N>` (`workspace: "inherit"`, **Gemini Helium (High)**, fallback **Gemini Helium**) with **only**: (1) target plan + linked spec (if any), (2) `$ARGUMENTS` focus constraints, (3) active lens scratch paths for Iteration `N` (1–4 files) + output `<scratch>/iter-<N>-merged-findings.md`, (4) resolved absolute paths `<refs>/reviewer-rubric.md` and `<refs>/triage-protocol.md` ("read both first"), and (5) read-only/ignore-board rules and the no-worker-spawned-helpers rule.
+   - Spawn fresh `triage-i<N>` (`workspace: "inherit"`, **Gemini Helium (High)**, fallback **Gemini Helium**) with **only**: (1) target plan + linked spec (if any) + `<scratch>/repo-index.txt` (includes the Plan & Spec Line Map for instant line citations) with exact line counts and byte sizes (`<N> lines, <KB> KB`), (2) `$ARGUMENTS` focus constraints, (3) active lens scratch paths for Iteration `N` (1–4 files) + output `<scratch>/iter-<N>-merged-findings.md`, (4) resolved absolute paths `<refs>/reviewer-rubric.md` and `<refs>/triage-protocol.md` ("read both first"), and (5) read-only/ignore-board rules and the no-worker-spawned-helpers rule.
 3. **Kill, verify clean tree & spot-check merged output:**
-   - Kill `triage-i<N>` immediately upon completion and verify `git status --porcelain` + target plan hash still match the pre-Step-1 baseline.
-   - Read `<scratch>/iter-<N>-merged-findings.md` (still skipping raw lens files). Whenever `triage-i<N>` dropped or demoted a `Critical`/`Important` finding (especially if doing so retires a lens or yields post-triage `0/0`), spot-check its cited disk evidence/rationale against disk; if unsubstantiated, restore that finding to its original severity in `Verified Findings` (updating `<scratch>/iter-<N>-merged-findings.md` and counts before Step 2).
+   - Kill `triage-i<N>` immediately upon completion and run `node "<scripts>/plan-ops.mjs" baseline "<target-plan>" "<scratch>" --merged "<scratch>/iter-<N>-merged-findings.md"` in parallel with `read_board` and reading `<scratch>/iter-<N>-merged-findings.md` (still skipping raw lens files). Whenever `triage-i<N>` dropped or demoted a `Critical`/`Important` finding (especially if doing so retires a lens or yields post-triage `0/0`), spot-check its cited disk evidence/rationale against disk; if unsubstantiated, restore that finding to its original severity in `Verified Findings` (updating `<scratch>/iter-<N>-merged-findings.md` and counts before Step 2).
 
 ### Step 2: Evaluate Stop Condition & Escalation Routing
 
@@ -113,11 +118,15 @@ Evaluate strictly on **post-triage** `Critical`/`Important` counts:
 ### Step 3: Auto-Fix ALL Verified Findings
 
 1. **Reuse pre-fix snapshot & dispatch fixer:**
-   - Reuse `<scratch>/iter-<N>-plan-before.md` from Setup (`N == 1`) or the prior post-fix command (`N >= 2`), copying only if missing (no standalone `Copy-Item` turn; works even for untracked/gitignored plans).
-   - **Normal (`!escalate_direct`):** Spawn fresh `fixer-i<N>` (**Gemini Helium (High)**) with target plan (+ linked spec), `$ARGUMENTS` focus, `<scratch>/iter-<N>-merged-findings.md`, output `<scratch>/iter-<N>-fix-report.md`, `<refs>/fixer-protocol.md` ("read this first"), and no-helpers rule.
+   - Reuse `<scratch>/iter-<N>-plan-before.md` from `plan-ops.mjs setup` (`N == 1`) or `plan-ops.mjs diff` (`N >= 2`), copying only if missing (no standalone `Copy-Item` turn; works even for untracked/gitignored plans).
+   - **Normal (`!escalate_direct`):** Spawn fresh `fixer-i<N>` (**Gemini Helium (High)**) with target plan (`<N> lines, <KB> KB`), optional on-demand linked spec path (*"read targeted lines ONLY if a finding lacks verbatim spec detail — do NOT preload full spec on Turn 1"*), `$ARGUMENTS` focus, `<scratch>/iter-<N>-merged-findings.md` (`<N> lines, <KB> KB`), output `<scratch>/iter-<N>-fix-report.md`, `<refs>/fixer-protocol.md` ("read this first"), direct Turn-2 batched edit guidance when triage already quoted verbatim symbols/rules, and no-helpers rule.
    - **Direct Neon High (`escalate_direct`):** Skip Helium and spawn fresh `fixer-i<N>-esc` (**Gemini 4 Neon (High)**) with the same inputs plus `<scratch>/iter-<N-1>-fix-report.md`, writing to `<scratch>/iter-<N>-fix-esc-report.md`.
 2. **Generate diff (inline when compact), verify FP claims & route next round:**
-   - In **one** turn with `read_board`, killing the fixer (or ready to kill), and reading the fix report, run one command that: (a) writes a compact line-numbered `<scratch>/iter-<N>-plan.diff` via `git -c core.autocrlf=false diff --no-index -U1 -- <scratch>/iter-<N>-plan-before.md <target-plan>` (exit `1` = diff exists), prefixing hunk lines with updated-plan line numbers (`<line>|+...`, `<line>| ...`, `-|-...` from each `@@ ... +<start>` header), (b) checks `git status --porcelain` + updated plan SHA-256 + exact line counts **and byte sizes** of `<target-plan>` and `<scratch>/iter-<N>-plan.diff` (`(Get-Content <f>).Count` and `(Get-Item <f>).Length`, never `Measure-Object -Line`), (c) snapshots the updated plan to `<scratch>/iter-<N+1>-plan-before.md`, (d) prints `<scratch>/iter-<N>-plan.diff` only if `diffLines <= 180` **and** `diffBytes <= 12000` (else prints `git -c core.autocrlf=false diff --no-index --stat` + exact line/byte counts), and (e) ends with `exit 0` so `git diff --no-index`'s normal exit code `1` never surfaces as a false failure.
+   - In **one** turn with `read_board`, killing the fixer (or ready to kill), and reading the fix report, run:
+     ```text
+     node "<scripts>/plan-ops.mjs" diff "<target-plan>" "<scratch>" --iter <N>
+     ```
+     This writes target-line-numbered `<scratch>/iter-<N>-plan.diff` (`-U1`, CRLF-clean, `<line>|+`/`<line>| `/`-|`), snapshots the updated plan to `<scratch>/iter-<N+1>-plan-before.md`, prints `HEAD`, `PLAN_SHA256`, `PLAN_*`, `DIFF_*`, `GIT_STATUS_*`, and inlines `DIFF_BODY_START..END` when `DIFF_LINES <= 180` AND `DIFF_BYTES <= 12000` (else `DIFF_STAT_START..END`), always exiting `0`.
    - Sanity-check edits (standalone completeness, skipped-FP claims, `Touched Lens Scopes`) from the fix report + diff (skip `read_file` on a non-inlined diff when `Skipped false positives == 0` AND `retired_lenses` is empty, since all lenses already re-audit 100% of it on Neon High); read updated plan windows only if `Skipped false positives > 0` or a hunk needs context.
    - **Verify every fixer-skipped `Critical`/`Important` FP claim (regardless of `Fixed` count):** Verify cited disk evidence immediately. If rejected on `fixer-i<N>`, kill `fixer-i<N>`, record issue(s) in `neon_attempted_issues`, escalate to fresh `fixer-i<N>-esc` (**Gemini 4 Neon (High)**) with the current plan, merged findings, `iter-<N>-fix-report.md`, rejected-FP details, and `<refs>/fixer-protocol.md` → `<scratch>/iter-<N>-fix-esc-report.md`, then regenerate `iter-<N>-plan.diff` (still vs `iter-<N>-plan-before.md`) and re-evaluate (if `-esc` still rejects without valid evidence, keep in `failed_active_lenses`; never spawn a duplicate `-esc`). If confirmed, move to `Dropped False Positives` and recompute `failed_active_lenses` (retiring lenses with `0` remaining `Critical + Important`).
    - Set `last_iter_escalated = true` if `fixer-i<N>-esc` ran, else `false`. Take the **union** of `TOUCHED` lenses if both `fixer-i<N>` and `fixer-i<N>-esc` ran.

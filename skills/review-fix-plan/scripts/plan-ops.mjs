@@ -1,0 +1,1326 @@
+#!/usr/bin/env node
+/**
+ * Cross-platform Node.js helper for /dev-kit:review-fix-plan.
+ * Replaces ad-hoc PowerShell setup, repo-index, baseline, fast-path, and diff scripts
+ * so Windows Sandbox runs stay deterministic, UTF-8 byte-safe, and free of regex/quoting bugs.
+ */
+
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
+
+const DEFAULT_CHUNK_MAX_LINES = 800;
+const DEFAULT_CHUNK_MAX_BYTES = 40960;
+const INLINE_DIFF_MAX_LINES = 180;
+const INLINE_DIFF_MAX_BYTES = 12000;
+const REPO_INDEX_MAX_FILE_LINES = 150;
+const REPO_INDEX_MAX_TOC_LINES = 70;
+
+const BINARY_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico', '.avif', '.heic', '.heif',
+  '.mp4', '.mov', '.webm', '.mkv', '.avi', '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac',
+  '.pdf', '.zip', '.tar', '.gz', '.7z', '.woff', '.woff2', '.ttf', '.otf', '.eot',
+  '.exe', '.dll', '.so', '.dylib', '.wasm', '.sqlite', '.db', '.psd', '.ai', '.pyc',
+]);
+
+const CODE_SYMBOL_EXTENSIONS = new Set([
+  '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.cs',
+]);
+
+const KNOWN_TEXT_EXTENSIONS = new Set([
+  '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.cs',
+  '.java', '.kt', '.rb', '.php', '.sql', '.json', '.jsonc', '.yaml', '.yml', '.toml',
+  '.css', '.scss', '.sass', '.less', '.html', '.htm', '.xml', '.svg', '.md', '.mdx',
+  '.txt', '.env', '.sh', '.ps1', '.bat', '.cmd', '.graphql', '.gql', '.prisma', '.proto',
+]);
+
+const KNOWN_ROOT_FILES = new Set([
+  'README.md', 'SETUP.md', 'AGENTS.md', 'GEMINI.md', 'CLAUDE.md', 'CHANGELOG.md',
+  'package.json', 'tsconfig.json', 'biome.json', 'biome.jsonc', 'pyproject.toml',
+  'Cargo.toml', 'go.mod', 'next.config.ts', 'next.config.mjs', 'next.config.js',
+  'eslint.config.mjs', 'eslint.config.js', 'vitest.config.ts', 'vite.config.ts',
+  'playwright.config.ts', 'jest.config.ts', 'jest.config.js', 'vercel.json',
+]);
+
+const SYMBOL_PREFIXES = [
+  'export ',
+  'async def ',
+  'def ',
+  'class ',
+  'pub fn ',
+  'pub struct ',
+  'pub enum ',
+  'pub trait ',
+  'func ',
+];
+
+function fail(message, code = 2) {
+  process.stderr.write(`${message}\n`);
+  process.exit(code);
+}
+
+function toPosixPath(p) {
+  return p.replaceAll('\\', '/');
+}
+
+function isAsciiDigit(code) {
+  return code >= 48 && code <= 57;
+}
+
+function runGit(args, cwd, allowFail = false) {
+  const res = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+
+  if (res.error) {
+    fail(`git failed: ${res.error.message}`, 2);
+  }
+
+  if (res.status !== 0 && !allowFail) {
+    const errText = (res.stderr || res.stdout || '').trim();
+    fail(errText || `git ${args.join(' ')} exited with ${res.status}`, res.status || 1);
+  }
+
+  return res;
+}
+
+function resolveRepoRoot(cwd) {
+  const res = runGit(['rev-parse', '--show-toplevel'], cwd, true);
+
+  if (res.status !== 0 || !res.stdout.trim()) {
+    return realpathSync(cwd);
+  }
+
+  return realpathSync(res.stdout.trim());
+}
+
+function countExactLines(text) {
+  if (text.length === 0) {
+    return 0;
+  }
+
+  let count = 1;
+
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      count += 1;
+    }
+  }
+
+  if (text.charCodeAt(text.length - 1) === 10) {
+    count -= 1;
+  }
+
+  return count;
+}
+
+function sha256File(filePath) {
+  const buf = readFileSync(filePath);
+  return createHash('sha256').update(buf).digest('hex').toUpperCase();
+}
+
+function readUtf8TextIfNotBinary(filePath) {
+  if (BINARY_EXTENSIONS.has(extname(filePath).toLowerCase())) {
+    return null;
+  }
+
+  const buf = readFileSync(filePath);
+  const probeLen = Math.min(buf.length, 4096);
+
+  for (let i = 0; i < probeLen; i += 1) {
+    if (buf[i] === 0) {
+      return null;
+    }
+  }
+
+  return buf.toString('utf8');
+}
+
+function computeSafeChunkRanges(text, maxLines = DEFAULT_CHUNK_MAX_LINES, maxBytes = DEFAULT_CHUNK_MAX_BYTES) {
+  if (text.length === 0) {
+    return '';
+  }
+
+  const lines = text.split('\n');
+
+  if (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+
+  if (lines.length === 0) {
+    return '';
+  }
+
+  const ranges = [];
+  let chunkStart = 1;
+  let chunkLines = 0;
+  let chunkBytes = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineBytes = Buffer.byteLength(lines[i], 'utf8') + 1;
+
+    if (chunkLines > 0 && (chunkLines + 1 > maxLines || chunkBytes + lineBytes > maxBytes)) {
+      ranges.push(`${chunkStart}-${i}`);
+      chunkStart = i + 1;
+      chunkLines = 0;
+      chunkBytes = 0;
+    }
+
+    chunkLines += 1;
+    chunkBytes += lineBytes;
+  }
+
+  ranges.push(`${chunkStart}-${lines.length}`);
+  return ranges.join(',');
+}
+
+function stepCodeFence(line, state) {
+  const trimmed = line.trimStart();
+
+  if (trimmed.length < 3) {
+    return;
+  }
+
+  const ch = trimmed[0];
+
+  if (ch !== '`' && ch !== '~') {
+    return;
+  }
+
+  let runLen = 0;
+
+  while (runLen < trimmed.length && trimmed[runLen] === ch) {
+    runLen += 1;
+  }
+
+  if (runLen < 3) {
+    return;
+  }
+
+  if (!state.in) {
+    state.in = true;
+    state.ch = ch;
+    state.len = runLen;
+    return;
+  }
+
+  if (state.ch === ch && runLen >= state.len && trimmed.slice(runLen).trim().length === 0) {
+    state.in = false;
+    state.ch = '';
+    state.len = 0;
+  }
+}
+
+function parseHeading(line) {
+  let level = 0;
+
+  while (level < line.length && line[level] === '#') {
+    level += 1;
+  }
+
+  if (level === 0 || level > 6 || line[level] !== ' ') {
+    return null;
+  }
+
+  return { level, text: line.slice(level + 1).trim() };
+}
+
+function isTaskHeading(line) {
+  const heading = parseHeading(line);
+
+  if (!heading) {
+    return false;
+  }
+
+  const lower = heading.text.toLowerCase();
+  return lower.startsWith('task ') || lower.startsWith('task:');
+}
+
+function stripTrailingLineRange(token) {
+  const colonIdx = token.lastIndexOf(':');
+
+  if (colonIdx <= 1) {
+    return token;
+  }
+
+  const suffix = token.slice(colonIdx + 1);
+
+  if (suffix.length === 0) {
+    return token;
+  }
+
+  let hasDigit = false;
+
+  for (let i = 0; i < suffix.length; i += 1) {
+    const code = suffix.charCodeAt(i);
+
+    if (isAsciiDigit(code)) {
+      hasDigit = true;
+    } else if (code !== 45 && code !== 44 && code !== 76 && code !== 108) {
+      // Allow '-', ',', 'L', 'l' in suffixes like :10-40, :10,20, or :L10-L40
+      return token;
+    }
+  }
+
+  return hasDigit ? token.slice(0, colonIdx) : token;
+}
+
+function cleanPathToken(rawToken) {
+  let token = rawToken.trim();
+
+  while (token.length > 0 && '(["\'<'.includes(token[0])) {
+    token = token.slice(1);
+  }
+
+  while (token.length > 0 && ')]"\'>,.;'.includes(token[token.length - 1])) {
+    token = token.slice(0, -1);
+  }
+
+  if (
+    token.length === 0 ||
+    token.length > 260 ||
+    token.includes(' ') ||
+    token.includes('://') ||
+    token.includes('*') ||
+    token.includes('<') ||
+    token.includes('>') ||
+    token.startsWith('-') ||
+    token.startsWith('/') ||
+    token.startsWith('@/')
+  ) {
+    return null;
+  }
+
+  const hashIdx = token.indexOf('#');
+  const withoutAnchor = hashIdx > 0 ? token.slice(0, hashIdx) : token;
+  const normalized = stripTrailingLineRange(withoutAnchor.replaceAll('\\', '/'));
+
+  if (normalized.length === 0) {
+    return null;
+  }
+
+  return normalized;
+}
+
+function collectLinePathTokens(line, { includeLinkText = false } = {}) {
+  const tokens = [];
+  let cursor = 0;
+
+  while (cursor < line.length) {
+    const open = line.indexOf('`', cursor);
+
+    if (open === -1) {
+      break;
+    }
+
+    const close = line.indexOf('`', open + 1);
+
+    if (close === -1) {
+      break;
+    }
+
+    const span = line.slice(open + 1, close).trim();
+    tokens.push(span);
+
+    // Also inspect whitespace-delimited tokens inside short command/snippet backticks (e.g., `npx vitest run src/...`)
+    if (span.includes(' ')) {
+      for (const part of span.split(/\s+/)) {
+        if (part.includes('/') || KNOWN_ROOT_FILES.has(part)) {
+          tokens.push(part);
+        }
+      }
+    }
+
+    cursor = close + 1;
+  }
+
+  cursor = 0;
+
+  while (cursor < line.length) {
+    const open = line.indexOf('](', cursor);
+
+    if (open === -1) {
+      break;
+    }
+
+    const close = line.indexOf(')', open + 2);
+
+    if (close === -1) {
+      break;
+    }
+
+    tokens.push(line.slice(open + 2, close).trim());
+
+    if (includeLinkText) {
+      const labelStart = line.lastIndexOf('[', open - 1);
+
+      if (labelStart !== -1 && labelStart + 1 < open) {
+        tokens.push(line.slice(labelStart + 1, open).trim());
+      }
+    }
+
+    cursor = close + 1;
+  }
+
+  return tokens;
+}
+
+function resolveCandidateRepoFile(rawToken, repoRoot, posixRoot, rootPrefix, baseDir = null) {
+  const cleaned = cleanPathToken(rawToken);
+
+  if (!cleaned) {
+    return null;
+  }
+
+  const isParentRelative = cleaned.startsWith('../');
+
+  if (cleaned.includes('..') && (!baseDir || !isParentRelative)) {
+    return null;
+  }
+
+  const stripped = cleaned.startsWith('./') ? cleaned.slice(2) : cleaned;
+
+  if (!stripped.includes('/') && !KNOWN_ROOT_FILES.has(stripped)) {
+    return null;
+  }
+
+  const candidateAbs =
+    baseDir && (isParentRelative || cleaned.startsWith('./'))
+      ? resolve(baseDir, cleaned)
+      : resolve(repoRoot, stripped);
+
+  if (!existsSync(candidateAbs)) {
+    return null;
+  }
+
+  let st;
+
+  try {
+    st = statSync(candidateAbs);
+  } catch {
+    return null;
+  }
+
+  if (!st.isFile() || st.size > 2 * 1024 * 1024) {
+    return null;
+  }
+
+  const realPosix = toPosixPath(realpathSync(candidateAbs));
+  const realCompare = process.platform === 'win32' ? realPosix.toLowerCase() : realPosix;
+
+  if (!realCompare.startsWith(rootPrefix)) {
+    return null;
+  }
+
+  return {
+    absPath: candidateAbs,
+    relPosix: realPosix.slice(posixRoot.length + 1),
+  };
+}
+
+function looksLikePlannedMissingRepoPath(rawToken) {
+  const cleaned = cleanPathToken(rawToken);
+
+  if (!cleaned || cleaned.includes('..')) {
+    return null;
+  }
+
+  const stripped = cleaned.startsWith('./') ? cleaned.slice(2) : cleaned;
+
+  if (!stripped.includes('/')) {
+    return null;
+  }
+
+  // Exclude API routes like /api/journal or api/journal (no file extension) and CLI flags.
+  const ext = extname(stripped).toLowerCase();
+
+  if (!KNOWN_TEXT_EXTENSIONS.has(ext)) {
+    return null;
+  }
+
+  // Require sane first segment (avoid strings like `foo/bar.ts` inside URLs or expressions).
+  const firstSeg = stripped.slice(0, stripped.indexOf('/'));
+
+  if (firstSeg.length === 0 || firstSeg.includes('(') || firstSeg.includes('{') || firstSeg.includes('=')) {
+    return null;
+  }
+
+  return stripped;
+}
+
+function isSpecLabeledLine(line) {
+  const lower = line.toLowerCase();
+  return (
+    lower.includes('spec:') ||
+    lower.includes('spec**:') ||
+    lower.includes('**spec') ||
+    lower.includes('design:') ||
+    lower.includes('design**:') ||
+    lower.includes('**design')
+  );
+}
+
+function extractLinkedSpec(rawLines, repoRoot, planAbs, planRelPosix) {
+  const fence = { in: false, ch: '', len: 0 };
+  const posixRoot = toPosixPath(repoRoot).replace(/\/+$/, '');
+  const rootPrefix = process.platform === 'win32' ? `${posixRoot.toLowerCase()}/` : `${posixRoot}/`;
+  const planCompare = process.platform === 'win32' ? planRelPosix.toLowerCase() : planRelPosix;
+  const planDir = dirname(planAbs);
+  const seen = new Set();
+  let preferred = null;
+  let fallback = null;
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const line = rawLines[idx];
+    stepCodeFence(line, fence);
+
+    if (fence.in) {
+      continue;
+    }
+
+    if (isTaskHeading(line)) {
+      break;
+    }
+
+    const labeled = isSpecLabeledLine(line);
+
+    for (const token of collectLinePathTokens(line, { includeLinkText: true })) {
+      const resolved = resolveCandidateRepoFile(token, repoRoot, posixRoot, rootPrefix, planDir);
+
+      if (!resolved || !resolved.relPosix.toLowerCase().endsWith('.md')) {
+        continue;
+      }
+
+      const relCompare = process.platform === 'win32' ? resolved.relPosix.toLowerCase() : resolved.relPosix;
+
+      if (relCompare === planCompare || seen.has(relCompare)) {
+        continue;
+      }
+
+      seen.add(relCompare);
+      const lower = resolved.relPosix.toLowerCase();
+
+      if (lower.includes('spec') || lower.includes('design')) {
+        preferred = resolved;
+        break;
+      }
+
+      if (labeled && !fallback) {
+        fallback = resolved;
+      }
+    }
+
+    if (preferred) {
+      break;
+    }
+  }
+
+  return preferred || fallback;
+}
+
+function discoverRepoRules(repoRoot) {
+  const found = new Set();
+  const addIfFile = (relPosix) => {
+    const abs = join(repoRoot, relPosix);
+
+    if (existsSync(abs) && statSync(abs).isFile()) {
+      found.add(relPosix);
+    }
+  };
+
+  for (const rootFile of ['AGENTS.md', 'GEMINI.md', 'CLAUDE.md', '.github/copilot-instructions.md']) {
+    addIfFile(rootFile);
+  }
+
+  const githubDir = join(repoRoot, '.github');
+
+  if (existsSync(githubDir) && statSync(githubDir).isDirectory()) {
+    for (const entry of readdirSync(githubDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.toLowerCase().includes('instructions') && entry.name.endsWith('.md')) {
+        found.add(`.github/${entry.name}`);
+      }
+    }
+  }
+
+  for (const dirRel of ['.agents/rules', '.github/instructions']) {
+    const dirAbs = join(repoRoot, dirRel);
+
+    if (!existsSync(dirAbs) || !statSync(dirAbs).isDirectory()) {
+      continue;
+    }
+
+    for (const entry of readdirSync(dirAbs, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.md')) {
+        found.add(`${dirRel}/${entry.name}`);
+      }
+    }
+  }
+
+  for (const skillsRel of ['.agents/skills', '.github/skills']) {
+    const skillsAbs = join(repoRoot, skillsRel);
+
+    if (!existsSync(skillsAbs) || !statSync(skillsAbs).isDirectory()) {
+      continue;
+    }
+
+    for (const entry of readdirSync(skillsAbs, { withFileTypes: true })) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+
+      const skillEntry = `${skillsRel}/${entry.name}/SKILL.md`;
+      addIfFile(skillEntry);
+    }
+  }
+
+  return Array.from(found).sort();
+}
+
+function extractHeadingLineMap(text, { includeStepBullets = false, maxEntries = 45 } = {}) {
+  const rawLines = text.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+  const fence = { in: false, ch: '', len: 0 };
+  const entries = [];
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i];
+    stepCodeFence(line, fence);
+
+    if (fence.in) {
+      continue;
+    }
+
+    const heading = parseHeading(line);
+
+    if (heading && (heading.level === 2 || heading.level === 3)) {
+      const prefix = '#'.repeat(heading.level);
+      const label = heading.text.length > 90 ? `${heading.text.slice(0, 87)}...` : heading.text;
+      entries.push(`L${i + 1}: ${prefix} ${label}`);
+    } else if (includeStepBullets) {
+      const trimmed = line.trim();
+
+      if (trimmed.startsWith('- [ ] **Step') || trimmed.startsWith('- [x] **Step') || trimmed.startsWith('- **Step')) {
+        const label = trimmed.length > 90 ? `${trimmed.slice(0, 87)}...` : trimmed;
+        entries.push(`L${i + 1}:   ${label}`);
+      }
+    }
+
+    if (entries.length >= maxEntries) {
+      break;
+    }
+  }
+
+  return entries;
+}
+
+function buildRepoIndex(planText, planRelPosix, specInfo, repoRoot) {
+  const rawLines = planText.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+  const fence = { in: false, ch: '', len: 0 };
+  const posixRoot = toPosixPath(repoRoot).replace(/\/+$/, '');
+  const rootPrefix = process.platform === 'win32' ? `${posixRoot.toLowerCase()}/` : `${posixRoot}/`;
+  const skipSet = new Set([planRelPosix.toLowerCase()]);
+
+  if (specInfo) {
+    skipSet.add(specInfo.relPosix.toLowerCase());
+  }
+
+  const existingFiles = new Map();
+  const missingFiles = new Set();
+
+  for (const line of rawLines) {
+    stepCodeFence(line, fence);
+
+    if (fence.in) {
+      continue;
+    }
+
+    for (const token of collectLinePathTokens(line)) {
+      const resolved = resolveCandidateRepoFile(token, repoRoot, posixRoot, rootPrefix);
+
+      if (resolved) {
+        const lower = resolved.relPosix.toLowerCase();
+
+        if (skipSet.has(lower) || lower.startsWith('docs/superpowers/')) {
+          continue;
+        }
+
+        if (!existingFiles.has(lower)) {
+          existingFiles.set(lower, resolved);
+        }
+
+        continue;
+      }
+
+      const missingCandidate = looksLikePlannedMissingRepoPath(token);
+
+      if (missingCandidate) {
+        const lower = missingCandidate.toLowerCase();
+
+        if (!skipSet.has(lower) && !lower.startsWith('docs/superpowers/') && !existingFiles.has(lower)) {
+          missingFiles.add(missingCandidate);
+        }
+      }
+    }
+  }
+
+  // Merge existing and missing entries sorted by path.
+  const allEntries = [
+    ...Array.from(existingFiles.values()).map((item) => ({ exists: true, relPosix: item.relPosix, absPath: item.absPath })),
+    ...Array.from(missingFiles)
+      .filter((rel) => !existingFiles.has(rel.toLowerCase()))
+      .map((relPosix) => ({ exists: false, relPosix, absPath: null })),
+  ].sort((a, b) => a.relPosix.localeCompare(b.relPosix));
+
+  const outLines = ['Exists | Lines | Path'];
+
+  for (const entry of allEntries) {
+    if (outLines.length >= REPO_INDEX_MAX_FILE_LINES) {
+      break;
+    }
+
+    if (!entry.exists) {
+      outLines.push(`false | 0 | ${entry.relPosix}`);
+      continue;
+    }
+
+    const text = readUtf8TextIfNotBinary(entry.absPath);
+
+    if (text === null) {
+      continue;
+    }
+
+    const lines = text.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+    const exactCount = countExactLines(text);
+    outLines.push(`true | ${exactCount} | ${entry.relPosix}`);
+
+    if (CODE_SYMBOL_EXTENSIONS.has(extname(entry.relPosix).toLowerCase())) {
+      for (let i = 0; i < lines.length; i += 1) {
+        if (outLines.length >= REPO_INDEX_MAX_FILE_LINES) {
+          break;
+        }
+
+        const line = lines[i];
+
+        if (SYMBOL_PREFIXES.some((prefix) => line.startsWith(prefix))) {
+          const trimmed = line.trim();
+          const clipped = trimmed.length > 120 ? `${trimmed.slice(0, 117)}...` : trimmed;
+          outLines.push(`  L${i + 1}: ${clipped}`);
+        }
+      }
+    }
+  }
+
+  // Append compact Plan & Spec Heading Line-Map so reviewers and triage cite exact line numbers without grep turns.
+  const planToc = extractHeadingLineMap(planText, { includeStepBullets: true, maxEntries: 50 });
+
+  if (planToc.length > 0) {
+    outLines.push('');
+    outLines.push(`## Plan Line Map (${planRelPosix})`);
+
+    for (const item of planToc) {
+      if (outLines.length >= REPO_INDEX_MAX_FILE_LINES + REPO_INDEX_MAX_TOC_LINES) {
+        break;
+      }
+
+      outLines.push(item);
+    }
+  }
+
+  if (specInfo) {
+    const specToc = extractHeadingLineMap(specInfo.text, { includeStepBullets: false, maxEntries: 25 });
+
+    if (specToc.length > 0) {
+      outLines.push('');
+      outLines.push(`## Spec Line Map (${specInfo.relPosix})`);
+
+      for (const item of specToc) {
+        if (outLines.length >= REPO_INDEX_MAX_FILE_LINES + REPO_INDEX_MAX_TOC_LINES + 25) {
+          break;
+        }
+
+        outLines.push(item);
+      }
+    }
+  }
+
+  return `${outLines.join('\n')}\n`;
+}
+
+function getGitBaseline(repoRoot) {
+  const headRes = runGit(['rev-parse', 'HEAD'], repoRoot, true);
+  const head = headRes.status === 0 ? headRes.stdout.trim() : 'NONE';
+  const statusRes = runGit(['status', '--porcelain'], repoRoot, true);
+  const rawStatus = statusRes.status === 0 ? statusRes.stdout.replace(/\r?\n$/, '') : '';
+  const statusLines = rawStatus.length > 0 ? rawStatus.split(/\r?\n/) : [];
+  return { head, rawStatus, statusLines };
+}
+
+function printGitStatusBlock(baseline) {
+  process.stdout.write(`HEAD=${baseline.head}\n`);
+  process.stdout.write(`GIT_STATUS_COUNT=${baseline.statusLines.length}\n`);
+  process.stdout.write('GIT_STATUS_START\n');
+
+  if (baseline.rawStatus.length > 0) {
+    process.stdout.write(`${baseline.rawStatus}\n`);
+  }
+
+  process.stdout.write('GIT_STATUS_END\n');
+}
+
+function parseHunkNewStart(hunkHeader) {
+  const plusIdx = hunkHeader.indexOf(' +');
+
+  if (plusIdx === -1) {
+    return -1;
+  }
+
+  const idx = plusIdx + 2;
+  let end = idx;
+
+  while (end < hunkHeader.length && isAsciiDigit(hunkHeader.charCodeAt(end))) {
+    end += 1;
+  }
+
+  if (end === idx) {
+    return -1;
+  }
+
+  return Number(hunkHeader.slice(idx, end));
+}
+
+function annotateDiffWithLineNumbers(diffOut) {
+  if (diffOut.length === 0) {
+    return '';
+  }
+
+  const lines = diffOut.split('\n');
+  const out = [];
+  let inHunk = false;
+  let newLine = 0;
+
+  for (const rawLine of lines) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+
+    if (line.startsWith('diff --git ') || line.startsWith('Binary files ')) {
+      inHunk = false;
+      out.push(line);
+      continue;
+    }
+
+    if (line.startsWith('@@ ')) {
+      newLine = parseHunkNewStart(line);
+      inHunk = newLine >= 0;
+      out.push(line);
+      continue;
+    }
+
+    if (inHunk) {
+      if (line.startsWith('+') && !line.startsWith('+++ ')) {
+        out.push(`${newLine}|${line}`);
+        newLine += 1;
+        continue;
+      }
+
+      if (line.startsWith('-') && !line.startsWith('--- ')) {
+        out.push(`-|${line}`);
+        continue;
+      }
+
+      if (line.startsWith(' ')) {
+        out.push(`${newLine}|${line}`);
+        newLine += 1;
+        continue;
+      }
+
+      if (line.startsWith('\\')) {
+        out.push(line);
+        continue;
+      }
+
+      inHunk = false;
+    }
+
+    out.push(line);
+  }
+
+  return out.join('\n');
+}
+
+function parseSeveritySummary(text) {
+  const lines = text.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+
+  for (const line of lines) {
+    const marker = '- **Severity Summary:**';
+    const idx = line.indexOf(marker);
+
+    if (idx === -1) {
+      continue;
+    }
+
+    const rest = line.slice(idx + marker.length).trim();
+    const parts = rest.split(',').map((p) => p.trim());
+    const counts = {};
+
+    for (const part of parts) {
+      const colon = part.indexOf(':');
+
+      if (colon === -1) {
+        return null;
+      }
+
+      const key = part.slice(0, colon).trim();
+      const val = Number(part.slice(colon + 1).trim());
+
+      if (!Number.isInteger(val) || val < 0) {
+        return null;
+      }
+
+      counts[key] = val;
+    }
+
+    if (
+      typeof counts.Critical === 'number' &&
+      typeof counts.Important === 'number' &&
+      typeof counts.Medium === 'number' &&
+      typeof counts.Minor === 'number'
+    ) {
+      return {
+        critical: counts.Critical,
+        important: counts.Important,
+        medium: counts.Medium,
+        minor: counts.Minor,
+      };
+    }
+
+    return null;
+  }
+
+  return null;
+}
+
+function extractFindingsSection(text) {
+  const lines = text.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+  const sectionLines = [];
+  let inFindings = false;
+
+  for (const line of lines) {
+    const heading = parseHeading(line);
+
+    if (heading && heading.level === 2) {
+      const lower = heading.text.toLowerCase();
+
+      if (lower === 'findings' || lower === 'medium' || lower === 'minor' || lower === 'critical' || lower === 'important') {
+        inFindings = true;
+        sectionLines.push(line);
+        continue;
+      }
+
+      if (inFindings) {
+        inFindings = false;
+      }
+    } else if (inFindings) {
+      sectionLines.push(line);
+    }
+  }
+
+  return sectionLines;
+}
+
+function verifyCanonicalZeroFindings(text) {
+  const sectionLines = extractFindingsSection(text);
+  const nonEmptyBody = sectionLines.filter((l) => !l.startsWith('## ') && l.trim().length > 0);
+  return nonEmptyBody.length === 1 && nonEmptyBody[0].trim() === 'None.';
+}
+
+function hasCriticalOrImportantInFindings(text) {
+  const sectionLines = extractFindingsSection(text);
+
+  for (const line of sectionLines) {
+    const lower = line.trim().toLowerCase();
+
+    if (
+      lower === '### critical' ||
+      lower === '### important' ||
+      lower.includes('[critical]') ||
+      lower.includes('[important]')
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function cmdSetup(args) {
+  let specOverride = null;
+  const positional = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--spec' && i + 1 < args.length) {
+      specOverride = args[i + 1];
+      i += 1;
+    } else {
+      positional.push(args[i]);
+    }
+  }
+
+  if (positional.length < 2) {
+    fail('Usage: plan-ops.mjs setup <plan-path> <scratch-dir> [--spec <spec-path>]', 2);
+  }
+
+  const cwd = process.cwd();
+  const repoRoot = resolveRepoRoot(cwd);
+  const planAbs = isAbsolute(positional[0]) ? resolve(positional[0]) : resolve(cwd, positional[0]);
+  const scratchDir = isAbsolute(positional[1]) ? resolve(positional[1]) : resolve(cwd, positional[1]);
+
+  if (!existsSync(planAbs) || !statSync(planAbs).isFile()) {
+    fail(`plan-ops setup: target plan not found: ${positional[0]}`, 2);
+  }
+
+  const planRealPosix = toPosixPath(realpathSync(planAbs));
+  const posixRoot = toPosixPath(repoRoot).replace(/\/+$/, '');
+  const rootPrefix = process.platform === 'win32' ? `${posixRoot.toLowerCase()}/` : `${posixRoot}/`;
+  const planCompare = process.platform === 'win32' ? planRealPosix.toLowerCase() : planRealPosix;
+  const planRelPosix = planCompare.startsWith(rootPrefix)
+    ? planRealPosix.slice(posixRoot.length + 1)
+    : planRealPosix;
+
+  const planText = readUtf8TextIfNotBinary(planAbs);
+
+  if (planText === null) {
+    fail(`plan-ops setup: target plan is binary or unreadable: ${positional[0]}`, 2);
+  }
+
+  mkdirSync(scratchDir, { recursive: true });
+  const beforePath = join(scratchDir, 'iter-1-plan-before.md');
+  copyFileSync(planAbs, beforePath);
+
+  const planLines = countExactLines(planText);
+  const planBytes = Buffer.byteLength(planText, 'utf8');
+  const planChunks = computeSafeChunkRanges(planText);
+  const planSha = sha256File(planAbs);
+
+  const rawPlanLines = planText.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+  let specResolved = null;
+
+  if (specOverride) {
+    const specAbs = isAbsolute(specOverride) ? resolve(specOverride) : resolve(cwd, specOverride);
+
+    if (existsSync(specAbs) && statSync(specAbs).isFile()) {
+      const realSpec = toPosixPath(realpathSync(specAbs));
+      const cmpSpec = process.platform === 'win32' ? realSpec.toLowerCase() : realSpec;
+      const relSpec = cmpSpec.startsWith(rootPrefix) ? realSpec.slice(posixRoot.length + 1) : realSpec;
+      specResolved = { absPath: specAbs, relPosix: relSpec };
+    }
+  } else {
+    specResolved = extractLinkedSpec(rawPlanLines, repoRoot, planAbs, planRelPosix);
+  }
+
+  let specInfo = null;
+
+  if (specResolved) {
+    const specText = readUtf8TextIfNotBinary(specResolved.absPath);
+
+    if (specText !== null) {
+      specInfo = {
+        absPath: specResolved.absPath,
+        relPosix: specResolved.relPosix,
+        text: specText,
+        lines: countExactLines(specText),
+        bytes: Buffer.byteLength(specText, 'utf8'),
+        chunks: computeSafeChunkRanges(specText),
+      };
+    }
+  }
+
+  const repoRules = discoverRepoRules(repoRoot);
+  const indexContent = buildRepoIndex(planText, planRelPosix, specInfo, repoRoot);
+  const repoIndexPath = join(scratchDir, 'repo-index.txt');
+  writeFileSync(repoIndexPath, indexContent, 'utf8');
+
+  const repoIndexLines = countExactLines(indexContent);
+  const repoIndexBytes = Buffer.byteLength(indexContent, 'utf8');
+  const baseline = getGitBaseline(repoRoot);
+
+  process.stdout.write(`REPO_ROOT=${toPosixPath(repoRoot)}\n`);
+  process.stdout.write(`PLAN_PATH=${planRelPosix}\n`);
+  process.stdout.write(`PLAN_ABS=${toPosixPath(planAbs)}\n`);
+  process.stdout.write(`PLAN_LINES=${planLines}\n`);
+  process.stdout.write(`PLAN_BYTES=${planBytes}\n`);
+  process.stdout.write(`PLAN_CHUNKS=${planChunks}\n`);
+  process.stdout.write(`PLAN_SHA256=${planSha}\n`);
+  process.stdout.write(`BEFORE_SNAPSHOT=${toPosixPath(beforePath)}\n`);
+
+  if (specInfo) {
+    process.stdout.write(`SPEC_PATH=${specInfo.relPosix}\n`);
+    process.stdout.write(`SPEC_ABS=${toPosixPath(specInfo.absPath)}\n`);
+    process.stdout.write(`SPEC_LINES=${specInfo.lines}\n`);
+    process.stdout.write(`SPEC_BYTES=${specInfo.bytes}\n`);
+    process.stdout.write(`SPEC_CHUNKS=${specInfo.chunks}\n`);
+  } else {
+    process.stdout.write('SPEC_PATH=NONE\n');
+  }
+
+  process.stdout.write(`REPO_RULES=${repoRules.join(',')}\n`);
+  process.stdout.write(`REPO_INDEX_PATH=${toPosixPath(repoIndexPath)}\n`);
+  process.stdout.write(`REPO_INDEX_LINES=${repoIndexLines}\n`);
+  process.stdout.write(`REPO_INDEX_BYTES=${repoIndexBytes}\n`);
+  printGitStatusBlock(baseline);
+}
+
+function cmdBaseline(args) {
+  let iter = null;
+  let lenses = [];
+  let checkFastpath = false;
+  let mergedPath = null;
+  const positional = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--iter' && i + 1 < args.length) {
+      iter = Number(args[i + 1]);
+      i += 1;
+    } else if (args[i] === '--lenses' && i + 1 < args.length) {
+      lenses = args[i + 1]
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => s.length > 0);
+      i += 1;
+    } else if (args[i] === '--check-fastpath') {
+      checkFastpath = true;
+    } else if (args[i] === '--merged' && i + 1 < args.length) {
+      mergedPath = args[i + 1];
+      i += 1;
+    } else {
+      positional.push(args[i]);
+    }
+  }
+
+  if (positional.length < 2) {
+    fail('Usage: plan-ops.mjs baseline <plan-path> <scratch-dir> [--iter <N>] [--lenses a,b,c,d] [--check-fastpath] [--merged <path>]', 2);
+  }
+
+  const cwd = process.cwd();
+  const repoRoot = resolveRepoRoot(cwd);
+  const planAbs = isAbsolute(positional[0]) ? resolve(positional[0]) : resolve(cwd, positional[0]);
+  const scratchDir = isAbsolute(positional[1]) ? resolve(positional[1]) : resolve(cwd, positional[1]);
+
+  if (!existsSync(planAbs) || !statSync(planAbs).isFile()) {
+    fail(`plan-ops baseline: target plan not found: ${positional[0]}`, 2);
+  }
+
+  const baseline = getGitBaseline(repoRoot);
+  process.stdout.write(`PLAN_SHA256=${sha256File(planAbs)}\n`);
+  printGitStatusBlock(baseline);
+
+  if (mergedPath) {
+    const mergedAbs = isAbsolute(mergedPath) ? resolve(mergedPath) : resolve(cwd, mergedPath);
+
+    if (existsSync(mergedAbs) && statSync(mergedAbs).isFile()) {
+      const mergedText = readFileSync(mergedAbs, 'utf8');
+      process.stdout.write(`MERGED_EXISTS=true\n`);
+      process.stdout.write(`MERGED_LINES=${countExactLines(mergedText)}\n`);
+      process.stdout.write(`MERGED_BYTES=${Buffer.byteLength(mergedText, 'utf8')}\n`);
+    } else {
+      process.stdout.write('MERGED_EXISTS=false\n');
+    }
+  }
+
+  if (iter !== null && lenses.length > 0) {
+    let allFastpathOk = true;
+    let allZero = true;
+    const notesBlocks = [];
+
+    for (const lens of lenses) {
+      const reportPath = join(scratchDir, `iter-${iter}-lens-${lens}.md`);
+      const tag = lens.toUpperCase();
+
+      if (!existsSync(reportPath) || !statSync(reportPath).isFile()) {
+        process.stdout.write(`LENS_${tag}_EXISTS=false\n`);
+        allFastpathOk = false;
+        allZero = false;
+        continue;
+      }
+
+      const text = readFileSync(reportPath, 'utf8');
+      const lines = countExactLines(text);
+      const bytes = Buffer.byteLength(text, 'utf8');
+      const summary = parseSeveritySummary(text);
+
+      process.stdout.write(`LENS_${tag}_EXISTS=true\n`);
+      process.stdout.write(`LENS_${tag}_LINES=${lines}\n`);
+      process.stdout.write(`LENS_${tag}_BYTES=${bytes}\n`);
+
+      if (!summary) {
+        process.stdout.write(`LENS_${tag}_SUMMARY=MALFORMED\n`);
+        allFastpathOk = false;
+        allZero = false;
+        continue;
+      }
+
+      process.stdout.write(
+        `LENS_${tag}_SUMMARY=C:${summary.critical},I:${summary.important},M:${summary.medium},N:${summary.minor}\n`,
+      );
+
+      if (summary.critical > 0 || summary.important > 0 || hasCriticalOrImportantInFindings(text)) {
+        allFastpathOk = false;
+        allZero = false;
+        continue;
+      }
+
+      if (summary.medium === 0 && summary.minor === 0) {
+        if (!verifyCanonicalZeroFindings(text)) {
+          allFastpathOk = false;
+          allZero = false;
+        }
+      } else {
+        allZero = false;
+
+        if (checkFastpath) {
+          const findings = extractFindingsSection(text);
+          notesBlocks.push({ tag, findings });
+        }
+      }
+    }
+
+    if (checkFastpath) {
+      process.stdout.write(`FASTPATH_0_0=${allFastpathOk}\n`);
+      process.stdout.write(`FASTPATH_ALL_ZERO=${allFastpathOk && allZero}\n`);
+
+      if (allFastpathOk && !allZero && notesBlocks.length > 0) {
+        process.stdout.write('FASTPATH_NOTES_START\n');
+
+        for (const block of notesBlocks) {
+          process.stdout.write(`=== Lens ${block.tag} ===\n`);
+
+          for (const line of block.findings) {
+            process.stdout.write(`${line}\n`);
+          }
+        }
+
+        process.stdout.write('FASTPATH_NOTES_END\n');
+      }
+    }
+  }
+}
+
+function cmdDiff(args) {
+  let iter = null;
+  const positional = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--iter' && i + 1 < args.length) {
+      iter = Number(args[i + 1]);
+      i += 1;
+    } else {
+      positional.push(args[i]);
+    }
+  }
+
+  if (positional.length < 2 || !Number.isInteger(iter) || iter < 1) {
+    fail('Usage: plan-ops.mjs diff <plan-path> <scratch-dir> --iter <N>', 2);
+  }
+
+  const cwd = process.cwd();
+  const repoRoot = resolveRepoRoot(cwd);
+  const planAbs = isAbsolute(positional[0]) ? resolve(positional[0]) : resolve(cwd, positional[0]);
+  const scratchDir = isAbsolute(positional[1]) ? resolve(positional[1]) : resolve(cwd, positional[1]);
+  const beforePath = join(scratchDir, `iter-${iter}-plan-before.md`);
+  const diffPath = join(scratchDir, `iter-${iter}-plan.diff`);
+  const nextBeforePath = join(scratchDir, `iter-${iter + 1}-plan-before.md`);
+
+  if (!existsSync(planAbs) || !statSync(planAbs).isFile()) {
+    fail(`plan-ops diff: target plan not found: ${positional[0]}`, 2);
+  }
+
+  if (!existsSync(beforePath) || !statSync(beforePath).isFile()) {
+    fail(`plan-ops diff: before snapshot not found: ${beforePath}`, 2);
+  }
+
+  const diffRes = runGit(
+    ['-c', 'core.autocrlf=false', 'diff', '--no-index', '-U1', '--', beforePath, planAbs],
+    repoRoot,
+    true,
+  );
+
+  // git diff --no-index exits 0 (no diff) or 1 (diff exists); anything >= 2 is a real error.
+  if (diffRes.status !== 0 && diffRes.status !== 1) {
+    fail((diffRes.stderr || diffRes.stdout || `git diff failed with ${diffRes.status}`).trim(), 2);
+  }
+
+  const annotated = annotateDiffWithLineNumbers(diffRes.stdout);
+  const diffContent = annotated.length > 0 && !annotated.endsWith('\n') ? `${annotated}\n` : annotated;
+  writeFileSync(diffPath, diffContent, 'utf8');
+  copyFileSync(planAbs, nextBeforePath);
+
+  const planText = readFileSync(planAbs, 'utf8');
+  const planLines = countExactLines(planText);
+  const planBytes = Buffer.byteLength(planText, 'utf8');
+  const planChunks = computeSafeChunkRanges(planText);
+  const diffLines = countExactLines(diffContent);
+  const diffBytes = Buffer.byteLength(diffContent, 'utf8');
+  const diffChunks = computeSafeChunkRanges(diffContent);
+  const baseline = getGitBaseline(repoRoot);
+
+  process.stdout.write(`PLAN_SHA256=${sha256File(planAbs)}\n`);
+  process.stdout.write(`PLAN_LINES=${planLines}\n`);
+  process.stdout.write(`PLAN_BYTES=${planBytes}\n`);
+  process.stdout.write(`PLAN_CHUNKS=${planChunks}\n`);
+  process.stdout.write(`DIFF_PATH=${toPosixPath(diffPath)}\n`);
+  process.stdout.write(`DIFF_LINES=${diffLines}\n`);
+  process.stdout.write(`DIFF_BYTES=${diffBytes}\n`);
+  process.stdout.write(`DIFF_CHUNKS=${diffChunks}\n`);
+  process.stdout.write(`NEXT_BEFORE_SNAPSHOT=${toPosixPath(nextBeforePath)}\n`);
+  printGitStatusBlock(baseline);
+
+  if (diffLines <= INLINE_DIFF_MAX_LINES && diffBytes <= INLINE_DIFF_MAX_BYTES) {
+    process.stdout.write('DIFF_INLINED=true\n');
+    process.stdout.write('DIFF_BODY_START\n');
+
+    if (diffContent.length > 0) {
+      process.stdout.write(diffContent);
+    }
+
+    process.stdout.write('DIFF_BODY_END\n');
+  } else {
+    const statRes = runGit(
+      ['-c', 'core.autocrlf=false', 'diff', '--no-index', '--stat', '--', beforePath, planAbs],
+      repoRoot,
+      true,
+    );
+    process.stdout.write('DIFF_INLINED=false\n');
+    process.stdout.write('DIFF_STAT_START\n');
+
+    if (statRes.stdout.trim().length > 0) {
+      process.stdout.write(`${statRes.stdout.trimEnd()}\n`);
+    }
+
+    process.stdout.write('DIFF_STAT_END\n');
+  }
+}
+
+const [, , command, ...rest] = process.argv;
+
+switch (command) {
+  case 'setup':
+    cmdSetup(rest);
+    break;
+  case 'baseline':
+    cmdBaseline(rest);
+    break;
+  case 'diff':
+    cmdDiff(rest);
+    break;
+  default:
+    fail('Usage: plan-ops.mjs <setup|baseline|diff> ...', 2);
+}

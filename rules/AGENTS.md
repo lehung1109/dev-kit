@@ -83,3 +83,9 @@ Applies **only to direct user-facing chat responses** when proposing edits to ex
 1. **Per-file `diff` blocks, no Before/After duplicates:** Label each file path above a fenced `diff` block showing changed lines (`-` / `+`) with 2–3 context lines.
 2. **No unified-diff header noise:** Omit `--- a/`, `+++ b/`, and `@@` headers; separate non-adjacent hunks with `...` or separate labeled `diff` blocks.
 3. **Narrow exceptions:** Use language-tagged fenced blocks only for brand-new files, standalone conceptual examples, or complete copy-pasteable files explicitly requested by the user.
+
+# Lean Turn-1 Skill Invocation
+
+When the user explicitly invokes a manual slash-command skill (such as `/dev-kit:review-fix-plan` or `/dev-kit:swarm-sdd`):
+
+1. **Read `SKILL.md` alone on Turn 1:** Do not eagerly batch `read_file` on target plans, specs, or repo files alongside `SKILL.md` on Turn 1 — let the skill's own lean-setup and helper-script rules govern what enters coordinator context before the first `swarm add`.
