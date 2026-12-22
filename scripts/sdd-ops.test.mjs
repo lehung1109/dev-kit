@@ -534,3 +534,118 @@ test('review-package emits exact TOUCHED_FILE_LINES for modified and newly creat
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('review-package uses adaptive -U5/-U3 context and honors --context override', () => {
+  const repo = initTempRepo();
+
+  try {
+    mkdirSync(join(repo, 'docs'), { recursive: true });
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'plan.md'), '# Plan\n\n### Task 1: Context test\nEdit `src/big.txt`.\n', 'utf8');
+
+    // Create a 500-line file so we can test both small (<=400 changed lines) and large (>400 changed lines) diffs.
+    const lines = Array.from({ length: 500 }, (_, i) => `row-${i + 1}`);
+    writeFileSync(join(repo, 'src', 'big.txt'), lines.join('\n') + '\n', 'utf8');
+    execFileSync('git', ['add', 'src/big.txt'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'chore: add big file'], { cwd: repo });
+
+    const setupKv = parseKv(runOps(['setup', 'docs/plan.md'], repo).stdout);
+    const baseSha = setupKv.HEAD;
+
+    // 1. Small diff (1 changed line in the middle) -> adaptive -U5 (shows 5 context lines above/below).
+    lines[19] = 'row-20-updated';
+    writeFileSync(join(repo, 'src', 'big.txt'), lines.join('\n') + '\n', 'utf8');
+    execFileSync('git', ['add', 'src/big.txt'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'fix: tweak row 20'], { cwd: repo });
+
+    const smallRes = runOps(['review-package', 'docs/plan.md', baseSha, 'HEAD'], repo);
+    assert.equal(smallRes.status, 0, smallRes.stderr);
+    const smallKv = parseKv(smallRes.stdout);
+    assert.equal(smallKv.CONTEXT_LINES, '5');
+    const smallBody = readFileSync(smallKv.DIFF_PATH, 'utf8');
+    assert.ok(smallBody.includes('15| row-15'));
+    assert.ok(!smallBody.includes('14| row-14'));
+    assert.ok(smallBody.includes('25| row-25'));
+    assert.ok(!smallBody.includes('26| row-26'));
+
+    // 2. Explicit --context 1 override.
+    const overrideRes = runOps(['review-package', '--context', '1', 'docs/plan.md', baseSha, 'HEAD'], repo);
+    assert.equal(overrideRes.status, 0, overrideRes.stderr);
+    const overrideKv = parseKv(overrideRes.stdout);
+    assert.equal(overrideKv.CONTEXT_LINES, '1');
+    const overrideBody = readFileSync(overrideKv.DIFF_PATH, 'utf8');
+    assert.ok(overrideBody.includes('19| row-19'));
+    assert.ok(!overrideBody.includes('18| row-18'));
+    assert.ok(overrideBody.includes('21| row-21'));
+    assert.ok(!overrideBody.includes('22| row-22'));
+
+    // 3. Large diff (>400 changed lines) -> adaptive -U3.
+    const largeBase = overrideKv.HEAD;
+    const bulkLines = Array.from({ length: 450 }, (_, i) => `bulk-${i + 1}`);
+    writeFileSync(join(repo, 'src', 'bulk.txt'), bulkLines.join('\n') + '\n', 'utf8');
+    lines[299] = 'row-300-updated';
+    writeFileSync(join(repo, 'src', 'big.txt'), lines.join('\n') + '\n', 'utf8');
+    execFileSync('git', ['add', 'src/bulk.txt', 'src/big.txt'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'feat: add bulk file and tweak row 300'], { cwd: repo });
+
+    const largeRes = runOps(['review-package', 'docs/plan.md', largeBase, 'HEAD'], repo);
+    assert.equal(largeRes.status, 0, largeRes.stderr);
+    const largeKv = parseKv(largeRes.stdout);
+    assert.equal(largeKv.CONTEXT_LINES, '3');
+    const largeBody = readFileSync(largeKv.DIFF_PATH, 'utf8');
+    assert.ok(largeBody.includes('297| row-297'));
+    assert.ok(!largeBody.includes('296| row-296'));
+    assert.ok(largeBody.includes('303| row-303'));
+    assert.ok(!largeBody.includes('304| row-304'));
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('commit-package stages only scoped paths, commits, builds review-package in one call, and rejects broad pathspecs', () => {
+  const repo = initTempRepo();
+
+  try {
+    mkdirSync(join(repo, 'docs'), { recursive: true });
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'plan.md'), '# Plan\n\n### Task 1: Scoped commit\nCreate `src/scoped.ts`.\n', 'utf8');
+    const setupKv = parseKv(runOps(['setup', 'docs/plan.md'], repo).stdout);
+    const baseSha = setupKv.HEAD;
+
+    writeFileSync(join(repo, 'src', 'scoped.ts'), 'export const scoped = true;\n', 'utf8');
+    writeFileSync(join(repo, 'src', 'untracked.ts'), 'export const untouched = true;\n', 'utf8');
+
+    // Reject missing message or broad pathspec '.'.
+    const badBroad = runOps(['commit-package', 'docs/plan.md', baseSha, '-m', 'bad', '--', '.'], repo);
+    assert.equal(badBroad.status, 2);
+    assert.match(badBroad.stderr, /broad or invalid pathspec/);
+
+    const badNoMsg = runOps(['commit-package', 'docs/plan.md', baseSha, '--', 'src/scoped.ts'], repo);
+    assert.equal(badNoMsg.status, 2);
+
+    // Valid single-call commit + review-package leaves src/untracked.ts unstaged.
+    const okRes = runOps(
+      ['commit-package', 'docs/plan.md', baseSha, '-m', 'feat: add scoped module', '--', 'src/scoped.ts'],
+      repo,
+    );
+    assert.equal(okRes.status, 0, okRes.stderr);
+    const kv = parseKv(okRes.stdout);
+    assert.equal(kv.COMMITS, '1');
+    assert.equal(kv.BASE, baseSha);
+    assert.notEqual(kv.HEAD, baseSha);
+    assert.equal(kv.CONTEXT_LINES, '5');
+    assert.equal(kv.TOUCHED_FILE_LINES, 'src/scoped.ts:1');
+    assert.match(kv.COMMIT_LIST, /^[0-9a-f]+ feat: add scoped module$/);
+    assert.ok(existsSync(kv.DIFF_PATH));
+
+    const diffBody = readFileSync(kv.DIFF_PATH, 'utf8');
+    assert.ok(diffBody.includes('1|+export const scoped = true;'));
+    assert.ok(!diffBody.includes('untracked.ts'));
+
+    const statusOut = execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' });
+    assert.ok(statusOut.includes('src/untracked.ts'));
+    assert.ok(!statusOut.includes('src/scoped.ts'));
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});

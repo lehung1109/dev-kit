@@ -1551,7 +1551,59 @@ function cmdTaskBrief(planArg, taskId, outArg, cwd) {
   process.stdout.write(`wrote ${toPosixPath(outPath)}: ${result.lines} lines\n`);
 }
 
-function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd, { allowEmpty = false } = {}) {
+const ADAPTIVE_SMALL_DIFF_LINE_LIMIT = 400;
+const ADAPTIVE_SMALL_DIFF_CONTEXT = 5;
+const ADAPTIVE_LARGE_DIFF_CONTEXT = 3;
+
+function countChangedDiffLines(repoRoot, baseFull, headFull) {
+  const numstatOut = runGit(['diff', '--numstat', `${baseFull}..${headFull}`], repoRoot).stdout;
+  let total = 0;
+
+  for (const rawLine of numstatOut.split(/\r?\n/)) {
+    if (!rawLine) {
+      continue;
+    }
+
+    const parts = rawLine.split('\t');
+
+    if (parts.length < 2) {
+      continue;
+    }
+
+    const added = Number(parts[0]);
+    const deleted = Number(parts[1]);
+
+    if (Number.isFinite(added)) {
+      total += added;
+    }
+
+    if (Number.isFinite(deleted)) {
+      total += deleted;
+    }
+  }
+
+  return total;
+}
+
+function resolveDiffContextLines(repoRoot, baseFull, headFull, explicitContext) {
+  if (explicitContext !== null && explicitContext !== undefined) {
+    return explicitContext;
+  }
+
+  const changedLines = countChangedDiffLines(repoRoot, baseFull, headFull);
+  return changedLines <= ADAPTIVE_SMALL_DIFF_LINE_LIMIT
+    ? ADAPTIVE_SMALL_DIFF_CONTEXT
+    : ADAPTIVE_LARGE_DIFF_CONTEXT;
+}
+
+function cmdReviewPackage(
+  planArg,
+  baseRef,
+  headRef,
+  outArg,
+  cwd,
+  { allowEmpty = false, contextLines = null } = {},
+) {
   const resolvedHeadRef = headRef || 'HEAD';
   const { workspace, repoRoot } = resolveWorkspace(planArg, cwd);
 
@@ -1601,6 +1653,7 @@ function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd, { allowEmpty =
         `DIRTY_COUNT=${dirtyCount}`,
         'COMMIT_LIST=',
         'TOUCHED_FILE_LINES=',
+        `CONTEXT_LINES=${contextLines ?? ADAPTIVE_SMALL_DIFF_CONTEXT}`,
       ].join('\n') + '\n',
     );
     return;
@@ -1610,6 +1663,7 @@ function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd, { allowEmpty =
     ? resolve(cwd, outArg)
     : join(workspace, `review-${baseShort}..${headShort}.diff`);
 
+  const resolvedContext = resolveDiffContextLines(repoRoot, baseFull, headFull, contextLines);
   const logOut = runGit(['log', '--format=medium', `${baseFull}..${headFull}`], repoRoot).stdout;
   const commitListRaw = runGit(['log', '--format=%h %s', '-n', '10', `${baseFull}..${headFull}`], repoRoot).stdout;
   const commitList = commitListRaw
@@ -1618,7 +1672,7 @@ function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd, { allowEmpty =
     .filter((l) => l.length > 0)
     .join(' | ');
   const statOut = runGit(['diff', '--stat', `${baseFull}..${headFull}`], repoRoot).stdout;
-  const diffOut = runGit(['diff', '-U10', `${baseFull}..${headFull}`], repoRoot).stdout;
+  const diffOut = runGit(['diff', `-U${resolvedContext}`, `${baseFull}..${headFull}`], repoRoot).stdout;
   const annotatedDiff = annotateDiffWithLineNumbers(diffOut);
 
   const pkgContent = [
@@ -1655,8 +1709,46 @@ function cmdReviewPackage(planArg, baseRef, headRef, outArg, cwd, { allowEmpty =
       `DIRTY_COUNT=${dirtyCount}`,
       `COMMIT_LIST=${commitList}`,
       `TOUCHED_FILE_LINES=${touchedFileLines.join(',')}`,
+      `CONTEXT_LINES=${resolvedContext}`,
     ].join('\n') + '\n',
   );
+}
+
+function cmdCommitPackage(
+  planArg,
+  baseRef,
+  message,
+  files,
+  cwd,
+  { allowEmpty = false, contextLines = null } = {},
+) {
+  if (!message || message.trim().length === 0) {
+    fail('sdd-ops commit-package: non-empty -m/--message is required', 2);
+  }
+
+  if (!Array.isArray(files) || files.length === 0) {
+    fail('sdd-ops commit-package: at least one scoped file path is required after --', 2);
+  }
+
+  for (const rawFile of files) {
+    const trimmed = rawFile.trim();
+
+    if (
+      trimmed.length === 0 ||
+      trimmed === '.' ||
+      trimmed === './' ||
+      trimmed === '..' ||
+      trimmed === '-A' ||
+      trimmed === '--all'
+    ) {
+      fail(`sdd-ops commit-package: refusing overly broad or invalid pathspec "${rawFile}"`, 2);
+    }
+  }
+
+  const { repoRoot } = resolveWorkspace(planArg, cwd);
+  runGit(['add', '--', ...files], repoRoot);
+  runGit(['commit', '-m', message], repoRoot);
+  cmdReviewPackage(planArg, baseRef, 'HEAD', undefined, cwd, { allowEmpty, contextLines });
 }
 
 function cmdCleanup(planArg, cwd) {
@@ -1684,7 +1776,8 @@ function main() {
         '  node sdd-ops.mjs setup [-C DIR] PLAN_FILE',
         '  node sdd-ops.mjs workspace [-C DIR] PLAN_FILE',
         '  node sdd-ops.mjs task-brief [-C DIR] PLAN_FILE TASK_ID [OUTFILE]',
-        '  node sdd-ops.mjs review-package [--allow-empty] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
+        '  node sdd-ops.mjs review-package [--allow-empty] [--context N] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
+        '  node sdd-ops.mjs commit-package [--allow-empty] [--context N] [-C DIR] PLAN_FILE BASE -m MESSAGE -- FILES...',
         '  node sdd-ops.mjs cleanup [-C DIR] PLAN_FILE',
       ].join('\n') + '\n',
     );
@@ -1695,6 +1788,7 @@ function main() {
   let rest = argv.slice(1);
   let cwd = process.cwd();
   let allowEmpty = false;
+  let contextLines = null;
 
   while (rest.length > 0) {
     if (rest[0] === '-C') {
@@ -1704,9 +1798,24 @@ function main() {
 
       cwd = resolve(rest[1]);
       rest = rest.slice(2);
-    } else if (subcommand === 'review-package' && rest[0] === '--allow-empty') {
+    } else if (
+      (subcommand === 'review-package' || subcommand === 'commit-package') &&
+      rest[0] === '--allow-empty'
+    ) {
       allowEmpty = true;
       rest = rest.slice(1);
+    } else if (
+      (subcommand === 'review-package' || subcommand === 'commit-package') &&
+      (rest[0] === '--context' || rest[0] === '-U')
+    ) {
+      const parsedContext = Number(rest[1]);
+
+      if (!rest[1] || !Number.isInteger(parsedContext) || parsedContext < 0 || parsedContext > 20) {
+        fail(`bad --context value (expected integer 0..20): ${rest[1] ?? ''}`, 2);
+      }
+
+      contextLines = parsedContext;
+      rest = rest.slice(2);
     } else {
       break;
     }
@@ -1729,10 +1838,67 @@ function main() {
       break;
     case 'review-package':
       if (rest.length < 2 || rest.length > 4) {
-        fail('usage: sdd-ops.mjs review-package [--allow-empty] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]', 2);
+        fail(
+          'usage: sdd-ops.mjs review-package [--allow-empty] [--context N] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
+          2,
+        );
       }
-      cmdReviewPackage(rest[0], rest[1], rest[2], rest[3], cwd, { allowEmpty });
+      cmdReviewPackage(rest[0], rest[1], rest[2], rest[3], cwd, { allowEmpty, contextLines });
       break;
+    case 'commit-package': {
+      const sepIdx = rest.indexOf('--');
+
+      if (sepIdx === -1) {
+        fail(
+          'usage: sdd-ops.mjs commit-package [--allow-empty] [--context N] [-C DIR] PLAN_FILE BASE -m MESSAGE -- FILES...',
+          2,
+        );
+      }
+
+      const preArgs = rest.slice(0, sepIdx);
+      const fileArgs = rest.slice(sepIdx + 1);
+      const positional = [];
+      let commitMessage = '';
+
+      for (let i = 0; i < preArgs.length; i += 1) {
+        const arg = preArgs[i];
+
+        if (arg === '-m' || arg === '--message') {
+          if (i + 1 >= preArgs.length) {
+            fail('sdd-ops commit-package: missing value for -m/--message', 2);
+          }
+
+          commitMessage = preArgs[i + 1];
+          i += 1;
+        } else if (arg === '--allow-empty') {
+          allowEmpty = true;
+        } else if (arg === '--context' || arg === '-U') {
+          const parsedContext = Number(preArgs[i + 1]);
+
+          if (i + 1 >= preArgs.length || !Number.isInteger(parsedContext) || parsedContext < 0 || parsedContext > 20) {
+            fail(`bad --context value (expected integer 0..20): ${preArgs[i + 1] ?? ''}`, 2);
+          }
+
+          contextLines = parsedContext;
+          i += 1;
+        } else {
+          positional.push(arg);
+        }
+      }
+
+      if (positional.length !== 2) {
+        fail(
+          'usage: sdd-ops.mjs commit-package [--allow-empty] [--context N] [-C DIR] PLAN_FILE BASE -m MESSAGE -- FILES...',
+          2,
+        );
+      }
+
+      cmdCommitPackage(positional[0], positional[1], commitMessage, fileArgs, cwd, {
+        allowEmpty,
+        contextLines,
+      });
+      break;
+    }
     case 'cleanup':
       if (rest.length !== 1) fail('usage: sdd-ops.mjs cleanup [-C DIR] PLAN_FILE', 2);
       cmdCleanup(rest[0], cwd);
