@@ -17,7 +17,7 @@ Read all active lens scratch reports passed for Iteration `N` (1–4 files). Ind
 
 Write `<scratch>/iter-<N>-merged-findings.md` with these exact top-level sections:
 
-1. `Verified Findings` (each item tagged with `Lens A`–`Lens D`, severity, exact plan location, evidence, and required fix)
+1. `Verified Findings` (each item tagged with `Lens A`–`Lens D`, severity, exact plan location, evidence, and a **fix-ready `Required Fix`** that quotes verbatim any concrete symbol, valid enum/role token, constant, prop signature, or regex you verified on disk so `fixer-i<N>` can edit without redundant repo re-reads or guesswork)
 2. `Cross-Lens Conflict Resolutions`
 3. `Demoted Findings`
 4. `Dropped False Positives`
