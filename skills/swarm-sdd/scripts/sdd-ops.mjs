@@ -1677,7 +1677,102 @@ function parseDiffGitPath(headerLine) {
   return headerLine.slice('diff --git '.length).trim();
 }
 
-function buildDiffIndexEntries(annotatedDiff) {
+const GENERATED_SUMMARY_MIN_LINES = 24;
+const GENERATED_SUMMARY_HEAD_LINES = 8;
+const GENERATED_SUMMARY_TAIL_LINES = 4;
+
+function splitDiffFileSections(annotatedDiff) {
+  const trimmed = annotatedDiff.trimEnd();
+
+  if (trimmed.length === 0) {
+    return [];
+  }
+
+  const lines = trimmed.split('\n');
+  const sections = [];
+  let current = null;
+
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      if (current) {
+        sections.push(current);
+      }
+
+      current = {
+        file: parseDiffGitPath(line),
+        lines: [line],
+        added: 0,
+        removed: 0,
+      };
+      continue;
+    }
+
+    if (!current) {
+      continue;
+    }
+
+    current.lines.push(line);
+
+    if (line.startsWith('+++ b/')) {
+      current.file = line.slice('+++ b/'.length).trim();
+    } else if (line.startsWith('-|-')) {
+      current.removed += 1;
+    } else {
+      const pipeIdx = line.indexOf('|+');
+
+      if (pipeIdx > 0 && isAsciiDigit(line.charCodeAt(0))) {
+        current.added += 1;
+      }
+    }
+  }
+
+  if (current) {
+    sections.push(current);
+  }
+
+  return sections;
+}
+
+function summarizeGeneratedDiff(annotatedDiff) {
+  const sections = splitDiffFileSections(annotatedDiff);
+
+  if (sections.length === 0) {
+    return { diffText: '', summarizedStats: new Map(), summarizedCount: 0 };
+  }
+
+  const outLines = [];
+  const summarizedStats = new Map();
+  let summarizedCount = 0;
+
+  for (const section of sections) {
+    if (isGeneratedOrDataArtifact(section.file) && section.lines.length > GENERATED_SUMMARY_MIN_LINES) {
+      const firstHunkIdx = section.lines.findIndex((l) => l.startsWith('@@ '));
+      const headerEnd = firstHunkIdx >= 0 ? firstHunkIdx + 1 : Math.min(4, section.lines.length);
+      const headerLines = section.lines.slice(0, headerEnd);
+      const bodyLines = section.lines.slice(headerEnd);
+
+      if (bodyLines.length > GENERATED_SUMMARY_HEAD_LINES + GENERATED_SUMMARY_TAIL_LINES + 2) {
+        const omittedCount =
+          bodyLines.length - GENERATED_SUMMARY_HEAD_LINES - GENERATED_SUMMARY_TAIL_LINES;
+        outLines.push(
+          ...headerLines,
+          ...bodyLines.slice(0, GENERATED_SUMMARY_HEAD_LINES),
+          `... [${omittedCount} generated/data diff lines omitted; inspect ${section.file} on disk if needed] ...`,
+          ...bodyLines.slice(-GENERATED_SUMMARY_TAIL_LINES),
+        );
+        summarizedStats.set(section.file, { added: section.added, removed: section.removed });
+        summarizedCount += 1;
+        continue;
+      }
+    }
+
+    outLines.push(...section.lines);
+  }
+
+  return { diffText: outLines.join('\n'), summarizedStats, summarizedCount };
+}
+
+function buildDiffIndexEntries(annotatedDiff, summarizedStats = new Map()) {
   const trimmed = annotatedDiff.trimEnd();
 
   if (trimmed.length === 0) {
@@ -1703,6 +1798,7 @@ function buildDiffIndexEntries(annotatedDiff) {
         endOffset: i,
         added: 0,
         removed: 0,
+        summarized: false,
       };
       continue;
     }
@@ -1729,6 +1825,16 @@ function buildDiffIndexEntries(annotatedDiff) {
     entries.push(current);
   }
 
+  for (const entry of entries) {
+    const original = summarizedStats.get(entry.file);
+
+    if (original) {
+      entry.added = original.added;
+      entry.removed = original.removed;
+      entry.summarized = true;
+    }
+  }
+
   return entries;
 }
 
@@ -1738,7 +1844,7 @@ function cmdReviewPackage(
   headRef,
   outArg,
   cwd,
-  { allowEmpty = false, contextLines = null } = {},
+  { allowEmpty = false, contextLines = null, summarizeGenerated = false } = {},
 ) {
   const resolvedHeadRef = headRef || 'HEAD';
   const { workspace, repoRoot } = resolveWorkspace(planArg, cwd);
@@ -1810,8 +1916,11 @@ function cmdReviewPackage(
   const statOut = runGit(['diff', '--stat', `${baseFull}..${headFull}`], repoRoot).stdout;
   const diffOut = runGit(['diff', `-U${resolvedContext}`, `${baseFull}..${headFull}`], repoRoot).stdout;
   const annotatedDiff = annotateDiffWithLineNumbers(diffOut);
-  const trimmedDiff = annotatedDiff.trimEnd();
-  const diffEntries = buildDiffIndexEntries(trimmedDiff);
+  const { diffText: finalDiffText, summarizedStats, summarizedCount } = summarizeGenerated
+    ? summarizeGeneratedDiff(annotatedDiff)
+    : { diffText: annotatedDiff.trimEnd(), summarizedStats: new Map(), summarizedCount: 0 };
+  const trimmedDiff = finalDiffText.trimEnd();
+  const diffEntries = buildDiffIndexEntries(trimmedDiff, summarizedStats);
 
   const prefixBeforeIndex = [
     `# Review package: ${baseFull}..${headFull}`,
@@ -1842,7 +1951,11 @@ function cmdReviewPackage(
     const indexLines = diffEntries.map((entry) => {
       const startLine = diffBaseLine + entry.startOffset;
       const endLine = diffBaseLine + entry.endOffset;
-      const tag = isGeneratedOrDataArtifact(entry.file) ? ' [generated/data]' : '';
+      const tag = entry.summarized
+        ? ' [generated/data, summarized]'
+        : isGeneratedOrDataArtifact(entry.file)
+          ? ' [generated/data]'
+          : '';
       return `- \`${entry.file}\` (+${entry.added}/-${entry.removed})${tag}: L${startLine}-L${endLine}`;
     });
 
@@ -1867,23 +1980,27 @@ function cmdReviewPackage(
   const diffChunks = computeSafeChunkRanges(pkgContent);
   const touchedFileLines = extractTouchedFileLines(repoRoot, baseFull, headFull);
 
-  process.stdout.write(
-    [
-      `DIFF_PATH=${toPosixPath(outPath)}`,
-      `BASE=${baseFull}`,
-      `HEAD=${headFull}`,
-      `SHORT_BASE=${baseShort}`,
-      `SHORT_HEAD=${headShort}`,
-      `COMMITS=${commitCount}`,
-      `LINES=${lines}`,
-      `BYTES=${bytes}`,
-      `DIFF_CHUNKS=${diffChunks}`,
-      `DIRTY_COUNT=${dirtyCount}`,
-      `COMMIT_LIST=${commitList}`,
-      `TOUCHED_FILE_LINES=${touchedFileLines.join(',')}`,
-      `CONTEXT_LINES=${resolvedContext}`,
-    ].join('\n') + '\n',
-  );
+  const outputLines = [
+    `DIFF_PATH=${toPosixPath(outPath)}`,
+    `BASE=${baseFull}`,
+    `HEAD=${headFull}`,
+    `SHORT_BASE=${baseShort}`,
+    `SHORT_HEAD=${headShort}`,
+    `COMMITS=${commitCount}`,
+    `LINES=${lines}`,
+    `BYTES=${bytes}`,
+    `DIFF_CHUNKS=${diffChunks}`,
+    `DIRTY_COUNT=${dirtyCount}`,
+    `COMMIT_LIST=${commitList}`,
+    `TOUCHED_FILE_LINES=${touchedFileLines.join(',')}`,
+    `CONTEXT_LINES=${resolvedContext}`,
+  ];
+
+  if (summarizeGenerated) {
+    outputLines.push(`SUMMARIZED_GENERATED_FILES=${summarizedCount}`);
+  }
+
+  process.stdout.write(`${outputLines.join('\n')}\n`);
 }
 
 function cmdCommitPackage(
@@ -1948,7 +2065,7 @@ function main() {
         '  node sdd-ops.mjs setup [-C DIR] PLAN_FILE',
         '  node sdd-ops.mjs workspace [-C DIR] PLAN_FILE',
         '  node sdd-ops.mjs task-brief [-C DIR] PLAN_FILE TASK_ID [OUTFILE]',
-        '  node sdd-ops.mjs review-package [--allow-empty] [--context N] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
+        '  node sdd-ops.mjs review-package [--allow-empty] [--summarize-generated] [--context N] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
         '  node sdd-ops.mjs commit-package [--allow-empty] [--context N] [-C DIR] PLAN_FILE BASE -m MESSAGE -- FILES...',
         '  node sdd-ops.mjs cleanup [-C DIR] PLAN_FILE',
       ].join('\n') + '\n',
@@ -1960,6 +2077,7 @@ function main() {
   let rest = argv.slice(1);
   let cwd = process.cwd();
   let allowEmpty = false;
+  let summarizeGenerated = false;
   let contextLines = null;
 
   while (rest.length > 0) {
@@ -1975,6 +2093,9 @@ function main() {
       rest[0] === '--allow-empty'
     ) {
       allowEmpty = true;
+      rest = rest.slice(1);
+    } else if (subcommand === 'review-package' && rest[0] === '--summarize-generated') {
+      summarizeGenerated = true;
       rest = rest.slice(1);
     } else if (
       (subcommand === 'review-package' || subcommand === 'commit-package') &&
@@ -2011,11 +2132,15 @@ function main() {
     case 'review-package':
       if (rest.length < 2 || rest.length > 4) {
         fail(
-          'usage: sdd-ops.mjs review-package [--allow-empty] [--context N] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
+          'usage: sdd-ops.mjs review-package [--allow-empty] [--summarize-generated] [--context N] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
           2,
         );
       }
-      cmdReviewPackage(rest[0], rest[1], rest[2], rest[3], cwd, { allowEmpty, contextLines });
+      cmdReviewPackage(rest[0], rest[1], rest[2], rest[3], cwd, {
+        allowEmpty,
+        contextLines,
+        summarizeGenerated,
+      });
       break;
     case 'commit-package': {
       const sepIdx = rest.indexOf('--');

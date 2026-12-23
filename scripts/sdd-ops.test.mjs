@@ -773,3 +773,99 @@ test('review-package emits Diff Index with exact file line ranges and generated/
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('review-package --summarize-generated collapses large generated/data diffs while keeping code diffs verbatim and Diff Index exact', () => {
+  const repo = initTempRepo();
+
+  try {
+    mkdirSync(join(repo, 'docs'), { recursive: true });
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    mkdirSync(join(repo, 'publishing', 'ep1', 'subtitles'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'plan.md'), '# Plan\n\n### Task 1: Build\nWork.\n', 'utf8');
+    const setupKv = parseKv(runOps(['setup', 'docs/plan.md'], repo).stdout);
+    const baseSha = setupKv.HEAD;
+
+    const codeLines = Array.from({ length: 40 }, (_, i) => `export const v${i + 1} = ${i + 1};`);
+    const srtLines = Array.from(
+      { length: 40 },
+      (_, i) => `${i + 1}\n00:00:${String(i).padStart(2, '0')},000 --> 00:00:${String(i + 1).padStart(2, '0')},000\nCue ${i + 1}\n`,
+    );
+    const guideLines = Array.from({ length: 60 }, (_, i) => `- Guide row ${i + 1}`);
+    const tinySnap = 'snapshot line 1\nsnapshot line 2\n';
+
+    writeFileSync(join(repo, 'src', 'core.ts'), codeLines.join('\n') + '\n', 'utf8');
+    writeFileSync(join(repo, 'publishing', 'ep1', 'subtitles', 'ep1.srt'), srtLines.join('\n'), 'utf8');
+    writeFileSync(join(repo, 'publishing', 'ep1', 'PUBLISH_GUIDE.md'), guideLines.join('\n') + '\n', 'utf8');
+    writeFileSync(join(repo, 'src', 'tiny.snap'), tinySnap, 'utf8');
+
+    execFileSync(
+      'git',
+      [
+        'add',
+        'src/core.ts',
+        'publishing/ep1/subtitles/ep1.srt',
+        'publishing/ep1/PUBLISH_GUIDE.md',
+        'src/tiny.snap',
+      ],
+      { cwd: repo },
+    );
+    execFileSync('git', ['commit', '-m', 'feat: add code and bulk generated outputs'], { cwd: repo });
+
+    const fullKv = parseKv(runOps(['review-package', 'docs/plan.md', baseSha, 'HEAD'], repo).stdout);
+    const sumRes = runOps(
+      ['review-package', '--summarize-generated', 'docs/plan.md', baseSha, 'HEAD'],
+      repo,
+    );
+    assert.equal(sumRes.status, 0, sumRes.stderr);
+    const sumKv = parseKv(sumRes.stdout);
+
+    assert.equal(sumKv.SUMMARIZED_GENERATED_FILES, '2');
+    assert.ok(Number(sumKv.LINES) < Number(fullKv.LINES) - 100);
+
+    const diffBody = readFileSync(sumKv.DIFF_PATH, 'utf8');
+    const diffLines = diffBody.trimEnd().split('\n');
+    assert.equal(Number(sumKv.LINES), diffLines.length);
+
+    // Code file remains 100% verbatim.
+    assert.ok(diffBody.includes('1|+export const v1 = 1;'));
+    assert.ok(diffBody.includes('40|+export const v40 = 40;'));
+
+    // Large generated files are summarized with omission markers; tiny .snap stays verbatim.
+    assert.ok(diffBody.includes('generated/data diff lines omitted; inspect publishing/ep1/subtitles/ep1.srt'));
+    assert.ok(diffBody.includes('generated/data diff lines omitted; inspect publishing/ep1/PUBLISH_GUIDE.md'));
+    assert.ok(diffBody.includes('2|+snapshot line 2'));
+
+    // Diff Index keeps accurate original (+A/-R) stats and exact Lstart-Lend positions.
+    const indexEntries = diffLines.filter((l) => l.startsWith('- `') && l.includes(': L'));
+    assert.equal(indexEntries.length, 4);
+
+    for (const entry of indexEntries) {
+      const m = entry.match(
+        /^- `([^`]+)` \(\+(\d+)\/-(\d+)\)( \[generated\/data(?:, summarized)?\])?: L(\d+)-L(\d+)$/,
+      );
+      assert.ok(m, `Unexpected index format: ${entry}`);
+      const [, relFile, addedStr, , tag, startStr, endStr] = m;
+      const start = Number(startStr);
+      const end = Number(endStr);
+      assert.ok(
+        diffLines[start - 1].startsWith(`diff --git a/${relFile} b/${relFile}`),
+        `Line ${start} mismatch for ${relFile}: ${diffLines[start - 1]}`,
+      );
+      assert.ok(end >= start && end <= diffLines.length);
+
+      if (relFile === 'publishing/ep1/PUBLISH_GUIDE.md') {
+        assert.equal(addedStr, '60');
+        assert.equal(tag, ' [generated/data, summarized]');
+      } else if (relFile === 'publishing/ep1/subtitles/ep1.srt') {
+        assert.equal(addedStr, '159');
+        assert.equal(tag, ' [generated/data, summarized]');
+      } else if (relFile === 'src/tiny.snap') {
+        assert.equal(tag, ' [generated/data]');
+      } else {
+        assert.equal(tag, undefined);
+      }
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
