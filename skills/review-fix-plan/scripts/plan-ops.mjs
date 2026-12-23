@@ -20,10 +20,10 @@ import {
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 
 const DEFAULT_CHUNK_MAX_LINES = 800;
-const DEFAULT_CHUNK_MAX_BYTES = 40960;
+const DEFAULT_CHUNK_MAX_BYTES = 44000;
 const INLINE_DIFF_MAX_LINES = 180;
 const INLINE_DIFF_MAX_BYTES = 12000;
-const REPO_INDEX_MAX_FILE_LINES = 220;
+const REPO_INDEX_MAX_FILE_LINES = 260;
 const REPO_INDEX_MAX_SYMBOLS_PER_FILE = 16;
 const REPO_INDEX_MAX_TOC_LINES = 70;
 const WORKSPACE_WALK_MAX_FILES = 8000;
@@ -686,8 +686,222 @@ function discoverRepoRules(repoRoot) {
   return Array.from(found).sort();
 }
 
-function partitionRepoRules(repoRules, planText, specText) {
+const GENERIC_SKILL_STOP_TOKENS = new Set([
+  'skill.md', 'agents.md', 'gemini.md', 'claude.md', 'readme.md', 'setup.md',
+  'package.json', 'tsconfig.json', 'pyproject.toml', 'index.ts', 'index.tsx', 'index.js',
+]);
+
+function extractFrontmatterDescription(text) {
+  const normalized = text.replaceAll('\r\n', '\n');
+
+  if (!normalized.startsWith('---\n')) {
+    return '';
+  }
+
+  const endIdx = normalized.indexOf('\n---\n', 4);
+
+  if (endIdx === -1) {
+    return '';
+  }
+
+  const fmLines = normalized.slice(4, endIdx).split('\n');
+  const descParts = [];
+  let inDesc = false;
+
+  for (const rawLine of fmLines) {
+    const trimmed = rawLine.trim();
+
+    if (trimmed.startsWith('description:')) {
+      inDesc = true;
+      const val = trimmed.slice('description:'.length).trim();
+
+      if (val && val !== '>' && val !== '>-' && val !== '|' && val !== '|-') {
+        descParts.push(val);
+      }
+
+      continue;
+    }
+
+    if (inDesc) {
+      if (rawLine.startsWith(' ') || rawLine.startsWith('\t')) {
+        descParts.push(trimmed);
+      } else {
+        inDesc = false;
+      }
+    }
+  }
+
+  return descParts.join(' ');
+}
+
+function isTokenBoundaryChar(code) {
+  return !(
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
+
+function containsWholeToken(haystackLower, needleLower) {
+  let start = 0;
+
+  while (start < haystackLower.length) {
+    const idx = haystackLower.indexOf(needleLower, start);
+
+    if (idx === -1) {
+      return false;
+    }
+
+    const beforeOk = idx === 0 || isTokenBoundaryChar(haystackLower.charCodeAt(idx - 1));
+    const afterIdx = idx + needleLower.length;
+    const afterOk = afterIdx >= haystackLower.length || isTokenBoundaryChar(haystackLower.charCodeAt(afterIdx));
+
+    if (beforeOk && afterOk) {
+      return true;
+    }
+
+    start = idx + 1;
+  }
+
+  return false;
+}
+
+function extractSkillDomainTokens(text) {
+  const fileTokens = new Set();
+  const identTokens = new Set();
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    if (
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      ch === '_'
+    ) {
+      const start = i;
+      i += 1;
+
+      while (i < text.length) {
+        const c = text[i];
+
+        if (
+          (c >= 'a' && c <= 'z') ||
+          (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') ||
+          c === '_' ||
+          c === '.' ||
+          c === '/' ||
+          c === '-'
+        ) {
+          i += 1;
+        } else {
+          break;
+        }
+      }
+
+      let raw = text.slice(start, i);
+
+      while (raw.length > 0 && (raw.endsWith('.') || raw.endsWith('-') || raw.endsWith('/'))) {
+        raw = raw.slice(0, -1);
+      }
+
+      if (raw.length < 4) {
+        continue;
+      }
+
+      const lower = raw.toLowerCase();
+      const base = lower.includes('/') ? lower.slice(lower.lastIndexOf('/') + 1) : lower;
+
+      if (GENERIC_SKILL_STOP_TOKENS.has(base) || lower.endsWith('/skill.md')) {
+        continue;
+      }
+
+      const ext = extname(base);
+
+      if (ext.length >= 2 && KNOWN_TEXT_EXTENSIONS.has(ext) && !base.startsWith('.')) {
+        fileTokens.add(base);
+
+        if (raw.includes('/')) {
+          fileTokens.add(lower);
+        }
+
+        continue;
+      }
+
+      if (!raw.includes('/') && !raw.includes('.') && !raw.includes('-')) {
+        const hasUnderscore = raw.includes('_') && raw.length >= 6 && !raw.startsWith('_');
+        let hasUpper = false;
+        let hasLower = false;
+
+        for (let k = 1; k < raw.length; k += 1) {
+          const code = raw.charCodeAt(k);
+
+          if (code >= 65 && code <= 90) {
+            hasUpper = true;
+          } else if (code >= 97 && code <= 122) {
+            hasLower = true;
+          }
+        }
+
+        const isCamelOrPascal = raw.length >= 6 && hasUpper && hasLower;
+
+        if (hasUnderscore || isCamelOrPascal) {
+          identTokens.add(lower);
+        }
+      }
+    } else {
+      i += 1;
+    }
+  }
+
+  return { fileTokens, identTokens };
+}
+
+function loadAgentsSkillContextMap(repoRoot) {
+  const byRel = new Map();
+
+  if (!repoRoot) {
+    return byRel;
+  }
+
+  const agentsPath = join(repoRoot, 'AGENTS.md');
+
+  if (!existsSync(agentsPath)) {
+    return byRel;
+  }
+
+  const text = readUtf8TextIfNotBinary(agentsPath);
+
+  if (!text) {
+    return byRel;
+  }
+
+  for (const rawLine of text.split('\n')) {
+    const lower = rawLine.toLowerCase();
+
+    if (!lower.includes('/skill.md')) {
+      continue;
+    }
+
+    for (const token of collectLinePathTokens(rawLine)) {
+      const cleaned = cleanPathToken(token);
+
+      if (cleaned && cleaned.toLowerCase().endsWith('/skill.md')) {
+        const key = cleaned.toLowerCase();
+        const prev = byRel.get(key) || '';
+        byRel.set(key, `${prev}\n${rawLine}`);
+      }
+    }
+  }
+
+  return byRel;
+}
+
+function partitionRepoRules(repoRules, planText, specText, repoRoot = null) {
   const corpus = `${planText}\n${specText || ''}`.toLowerCase();
+  const agentsMap = loadAgentsSkillContextMap(repoRoot);
   const referenced = [];
   const other = [];
 
@@ -706,6 +920,42 @@ function partitionRepoRules(repoRules, planText, specText) {
     const skillName = parts.length >= 3 ? parts[2] : '';
 
     if (corpus.includes(lower) || (skillName.length > 0 && corpus.includes(skillName))) {
+      referenced.push(rel);
+      continue;
+    }
+
+    // Secondary match: check high-signal domain tokens from skill frontmatter description & AGENTS.md reference line.
+    let matched = false;
+
+    if (repoRoot) {
+      const skillAbs = join(repoRoot, rel);
+      const skillText = existsSync(skillAbs) ? readUtf8TextIfNotBinary(skillAbs) : null;
+      const desc = skillText ? extractFrontmatterDescription(skillText) : '';
+      const agentsLine = agentsMap.get(lower) || '';
+      const { fileTokens, identTokens } = extractSkillDomainTokens(`${desc}\n${agentsLine}`);
+
+      let fileHits = 0;
+      let totalHits = 0;
+
+      for (const tok of fileTokens) {
+        if (containsWholeToken(corpus, tok)) {
+          fileHits += 1;
+          totalHits += 1;
+        }
+      }
+
+      for (const tok of identTokens) {
+        if (containsWholeToken(corpus, tok)) {
+          totalHits += 1;
+        }
+      }
+
+      if (totalHits >= 2 || (fileHits >= 1 && identTokens.size === 0)) {
+        matched = true;
+      }
+    }
+
+    if (matched) {
       referenced.push(rel);
     } else {
       other.push(rel);
@@ -1038,6 +1288,282 @@ function extractHeadingLineMap(text, { includeStepBullets = false, maxEntries = 
   return entries;
 }
 
+function collapseSpaces(text) {
+  let out = '';
+  let prevSpace = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    const isSpace = code === 32 || code === 9 || code === 10 || code === 13;
+
+    if (isSpace) {
+      if (!prevSpace && out.length > 0) {
+        out += ' ';
+        prevSpace = true;
+      }
+    } else {
+      out += text[i];
+      prevSpace = false;
+    }
+  }
+
+  return out.endsWith(' ') ? out.slice(0, -1) : out;
+}
+
+function clipSummary(text, maxLen = 180) {
+  return text.length > maxLen ? `${text.slice(0, maxLen - 3)}...` : text;
+}
+
+function countDelimiterDelta(line, openChar, closeChar) {
+  let delta = 0;
+  let inQuote = '';
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+
+    if (inQuote) {
+      if (ch === '\\') {
+        i += 1;
+      } else if (ch === inQuote) {
+        inQuote = '';
+      }
+
+      continue;
+    }
+
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inQuote = ch;
+    } else if (ch === openChar) {
+      delta += 1;
+    } else if (ch === closeChar) {
+      delta -= 1;
+    }
+  }
+
+  return delta;
+}
+
+function extractTsFieldName(trimmedLine) {
+  let rest = trimmedLine;
+
+  if (rest.startsWith('readonly ')) {
+    rest = rest.slice('readonly '.length).trimStart();
+  }
+
+  if (rest.length === 0 || !isIdentStart(rest.charCodeAt(0))) {
+    return null;
+  }
+
+  let end = 1;
+
+  while (end < rest.length && isIdentPart(rest.charCodeAt(end))) {
+    end += 1;
+  }
+
+  const after = rest.slice(end).trimStart();
+
+  if (after.startsWith(':') || after.startsWith('?:')) {
+    return rest.slice(0, end);
+  }
+
+  return null;
+}
+
+function condenseSymbolLine(lines, startIdx) {
+  const first = lines[startIdx].trim();
+
+  // Case 1: multi-line function / method signature with unclosed '('
+  const openParen = first.indexOf('(');
+
+  if (openParen !== -1 && countDelimiterDelta(first, '(', ')') > 0) {
+    const parts = [first];
+    let depth = countDelimiterDelta(first, '(', ')');
+    const limit = Math.min(lines.length, startIdx + 12);
+
+    for (let j = startIdx + 1; j < limit && depth > 0; j += 1) {
+      const next = lines[j].trim();
+
+      if (next.length === 0 || next.startsWith('#') || next.startsWith('//')) {
+        continue;
+      }
+
+      parts.push(next);
+      depth += countDelimiterDelta(next, '(', ')');
+    }
+
+    const joined = collapseSpaces(parts.join(' '))
+      .replaceAll('( ', '(')
+      .replaceAll(' )', ')')
+      .replaceAll(', )', ')')
+      .replaceAll(',)', ')');
+    return clipSummary(joined, 180);
+  }
+
+  // Case 2: multi-line TS export type / interface ending with '{'
+  if ((first.startsWith('export type ') || first.startsWith('export interface ')) && first.endsWith('{')) {
+    const fields = [];
+    let depth = countDelimiterDelta(first, '{', '}');
+    const limit = Math.min(lines.length, startIdx + 18);
+
+    for (let j = startIdx + 1; j < limit && depth > 0; j += 1) {
+      const next = lines[j].trim();
+
+      if (depth === 1 && !next.startsWith('//') && !next.startsWith('/*') && !next.startsWith('*')) {
+        const field = extractTsFieldName(next);
+
+        if (field) {
+          fields.push(field);
+        }
+      }
+
+      depth += countDelimiterDelta(next, '{', '}');
+    }
+
+    if (fields.length > 0) {
+      return clipSummary(`${first} ${fields.join(', ')} }`, 180);
+    }
+  }
+
+  return clipSummary(first, 180);
+}
+
+const PRIORITY_CONST_HINTS = ['GROUP', 'VALID_', 'SUPPORTED_', 'ALLOWED_', 'FORBIDDEN_', 'DEFAULT_'];
+
+function extractPythonTopLevelConst(lines, startIdx) {
+  const raw = lines[startIdx];
+
+  if (raw.length < 6 || raw[0] === ' ' || raw[0] === '\t' || raw[0] === '_') {
+    return null;
+  }
+
+  let end = 0;
+  let hasAlpha = false;
+
+  while (end < raw.length) {
+    const code = raw.charCodeAt(end);
+
+    if (code >= 65 && code <= 90) {
+      hasAlpha = true;
+      end += 1;
+    } else if ((code >= 48 && code <= 57) || code === 95) {
+      end += 1;
+    } else {
+      break;
+    }
+  }
+
+  if (!hasAlpha || end < 4) {
+    return null;
+  }
+
+  const name = raw.slice(0, end);
+  const eqIdx = raw.indexOf('=', end);
+
+  if (eqIdx === -1 || raw[eqIdx + 1] === '=') {
+    return null;
+  }
+
+  const rhs = raw.slice(eqIdx + 1).trim();
+
+  if (
+    !rhs.startsWith('(') &&
+    !rhs.startsWith('[') &&
+    !rhs.startsWith('{') &&
+    !rhs.startsWith('frozenset(')
+  ) {
+    return null;
+  }
+
+  const openChar = rhs.startsWith('[') ? '[' : rhs.startsWith('{') ? '{' : '(';
+  const closeChar = openChar === '[' ? ']' : openChar === '{' ? '}' : ')';
+  const parts = [raw.trim()];
+  let depth = countDelimiterDelta(raw, openChar, closeChar);
+  const limit = Math.min(lines.length, startIdx + 6);
+
+  for (let j = startIdx + 1; j < limit && depth > 0; j += 1) {
+    const next = lines[j].trim();
+
+    if (next.length === 0 || next.startsWith('#')) {
+      continue;
+    }
+
+    parts.push(next);
+    depth += countDelimiterDelta(next, openChar, closeChar);
+  }
+
+  const condensed = clipSummary(
+    collapseSpaces(parts.join(' '))
+      .replaceAll('( ', '(')
+      .replaceAll('[ ', '[')
+      .replaceAll('{ ', '{')
+      .replaceAll(' )', ')')
+      .replaceAll(' ]', ']')
+      .replaceAll(' }', '}')
+      .replaceAll(',)', ')')
+      .replaceAll(',]', ']')
+      .replaceAll(',}', '}'),
+    180,
+  );
+  const isHinted = PRIORITY_CONST_HINTS.some((hint) => name.includes(hint));
+  return { name, text: `  L${startIdx + 1}: ${condensed}`, isHinted };
+}
+
+function extractPythonCliFlags(lines) {
+  const flags = [];
+  const seen = new Set();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const callIdx = line.indexOf('.add_argument(');
+
+    if (callIdx === -1) {
+      continue;
+    }
+
+    let snippet = line.slice(callIdx + '.add_argument('.length);
+
+    if (!snippet.includes(')') && i + 1 < lines.length) {
+      snippet = `${snippet} ${lines[i + 1].trim()}`;
+    }
+
+    let cursor = 0;
+
+    while (cursor < snippet.length) {
+      const ch = snippet[cursor];
+
+      if (ch === '"' || ch === "'") {
+        const close = snippet.indexOf(ch, cursor + 1);
+
+        if (close === -1) {
+          break;
+        }
+
+        const val = snippet.slice(cursor + 1, close);
+
+        if (val.startsWith('--') && val.length >= 3 && !val.includes(' ')) {
+          if (!seen.has(val)) {
+            seen.add(val);
+            flags.push(val);
+          }
+        }
+
+        cursor = close + 1;
+      } else if (ch === '=' && snippet.slice(Math.max(0, cursor - 10), cursor).trim().length > 0) {
+        // Stop scanning once keyword arguments like default=... or help=... begin.
+        break;
+      } else {
+        cursor += 1;
+      }
+    }
+  }
+
+  if (flags.length === 0) {
+    return null;
+  }
+
+  return clipSummary(`  CLI flags: ${flags.join(', ')}`, 180);
+}
+
 function buildRepoIndex(planText, planRelPosix, specInfo, repoRoot) {
   const rawLines = planText.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
   const fence = { in: false, ch: '', len: 0 };
@@ -1223,7 +1749,19 @@ function buildRepoIndex(planText, planRelPosix, specInfo, repoRoot) {
     const prioritySymbols = [];
     const otherSymbols = [];
 
-    if (CODE_SYMBOL_EXTENSIONS.has(extname(entry.relPosix).toLowerCase())) {
+    const ext = extname(entry.relPosix).toLowerCase();
+
+    if (CODE_SYMBOL_EXTENSIONS.has(ext)) {
+      const isPy = ext === '.py';
+
+      if (isPy) {
+        const cliSummary = extractPythonCliFlags(lines);
+
+        if (cliSummary) {
+          prioritySymbols.push({ lineNum: 0, text: cliSummary });
+        }
+      }
+
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i];
 
@@ -1233,14 +1771,30 @@ function buildRepoIndex(planText, planRelPosix, specInfo, repoRoot) {
 
         if (SYMBOL_PREFIXES.some((prefix) => line.startsWith(prefix))) {
           const trimmed = line.trim();
-          const clipped = trimmed.length > 120 ? `${trimmed.slice(0, 117)}...` : trimmed;
+          const summary = condenseSymbolLine(lines, i);
           const symbolName = extractDeclaredSymbolName(trimmed);
-          const item = { lineNum: i + 1, text: `  L${i + 1}: ${clipped}` };
+          const item = { lineNum: i + 1, text: `  L${i + 1}: ${summary}` };
 
           if (symbolName && mentionedIds.has(symbolName)) {
             prioritySymbols.push(item);
           } else {
             otherSymbols.push(item);
+          }
+
+          continue;
+        }
+
+        if (isPy) {
+          const pyConst = extractPythonTopLevelConst(lines, i);
+
+          if (pyConst) {
+            const item = { lineNum: i + 1, text: pyConst.text };
+
+            if (pyConst.isHinted || mentionedIds.has(pyConst.name)) {
+              prioritySymbols.push(item);
+            } else {
+              otherSymbols.push(item);
+            }
           }
         }
       }
@@ -1727,6 +2281,7 @@ function cmdSetup(args) {
     repoRules,
     planText,
     specInfo ? specInfo.text : '',
+    repoRoot,
   );
   const indexContent = buildRepoIndex(planText, planRelPosix, specInfo, repoRoot);
   const repoIndexPath = join(scratchDir, 'repo-index.txt');

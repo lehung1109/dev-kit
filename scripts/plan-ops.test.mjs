@@ -559,3 +559,130 @@ test('baseline and diff detect disjoint vs scope-overlapping HEAD changes and pl
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('setup condenses multi-line signatures, TS type fields, Python CLI flags/constants, and matches domain-triggered skills', () => {
+  const repo = initTempRepo();
+  const scratch = mkdtempSync(join(tmpdir(), 'plan-ops-scratch-'));
+
+  try {
+    mkdirSync(join(repo, '.agents', 'skills', 'creating-bespoke-videos'), { recursive: true });
+    mkdirSync(join(repo, '.agents', 'skills', 'unrelated-skill'), { recursive: true });
+    mkdirSync(join(repo, 'scripts'), { recursive: true });
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    mkdirSync(join(repo, 'docs', 'superpowers', 'plans'), { recursive: true });
+
+    writeFileSync(
+      join(repo, 'AGENTS.md'),
+      [
+        '# Rules',
+        '- Bespoke video skill: `.agents/skills/creating-bespoke-videos/SKILL.md` and `bespoke_style_ledger.json` (`bespoke_stage`).',
+        '- Unrelated skill: `.agents/skills/unrelated-skill/SKILL.md` (`publish_ops.py`).',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(repo, '.agents', 'skills', 'creating-bespoke-videos', 'SKILL.md'),
+      [
+        '---',
+        'name: creating-bespoke-videos',
+        'description: Build bespoke_stage episode videos and custom Stage.tsx components.',
+        '---',
+        '# Bespoke Videos',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(repo, '.agents', 'skills', 'unrelated-skill', 'SKILL.md'),
+      [
+        '---',
+        'name: unrelated-skill',
+        'description: Manage publish_ops.py and channels_config.json schedules.',
+        '---',
+        '# Unrelated',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(repo, 'scripts', 'sync_drive.py'),
+      [
+        'EPISODE_GROUPS: tuple[str, ...] = (',
+        '    "artwork",',
+        '    "audio",',
+        '    "video",',
+        ')',
+        '',
+        'def run_sync(',
+        '    episode: str,',
+        '    dry_run: bool = False,',
+        ') -> int:',
+        '    return 0',
+        '',
+        'def main():',
+        '    parser.add_argument("--episode", required=True)',
+        '    parser.add_argument("--groups", default="artwork")',
+        '    parser.add_argument("--dry-run", action="store_true")',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(repo, 'src', 'types.ts'),
+      [
+        'export type StageProps = {',
+        '  readonly timeline: string;',
+        '  fps: number;',
+        '  hideOverlays?: boolean;',
+        '};',
+        '',
+        'export function resolveFrame(',
+        '  frame: number,',
+        '  fps: number,',
+        '): number {',
+        '  return frame / fps;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const planRel = 'docs/superpowers/plans/2026-12-23-domain.md';
+    // Intentionally omits the literal slug "creating-bespoke-videos" while referencing bespoke_stage + Stage.tsx
+    writeFileSync(
+      join(repo, planRel),
+      [
+        '# Domain Plan',
+        '',
+        '### Task 1: Build stage',
+        '- Use `presentation_mode: "bespoke_stage"` in `Stage.tsx` and update `bespoke_style_ledger.json`.',
+        '- Verify `scripts/sync_drive.py` and `src/types.ts`.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const res = runOps(['setup', planRel, scratch], repo);
+    assert.equal(res.status, 0, res.stderr);
+    const kv = parseKv(res.stdout);
+
+    assert.deepEqual(kv.REPO_RULES_REFERENCED.split(','), [
+      '.agents/skills/creating-bespoke-videos/SKILL.md',
+      'AGENTS.md',
+    ]);
+    assert.deepEqual(kv.REPO_RULES_OTHER.split(','), [
+      '.agents/skills/unrelated-skill/SKILL.md',
+    ]);
+
+    const indexText = readFileSync(join(scratch, 'repo-index.txt'), 'utf8');
+    assert.ok(indexText.includes('  CLI flags: --episode, --groups, --dry-run'), indexText);
+    assert.ok(indexText.includes('  L1: EPISODE_GROUPS: tuple[str, ...] = ("artwork", "audio", "video")'), indexText);
+    assert.ok(indexText.includes('  L7: def run_sync(episode: str, dry_run: bool = False) -> int:'), indexText);
+    assert.ok(indexText.includes('  L1: export type StageProps = { timeline, fps, hideOverlays }'), indexText);
+    assert.ok(indexText.includes('  L7: export function resolveFrame(frame: number, fps: number): number {'), indexText);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
