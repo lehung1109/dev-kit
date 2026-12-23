@@ -6,7 +6,8 @@ When creating or updating design specs (`docs/superpowers/specs/**`) or implemen
 2. **Contract-first drafting:** Lock a consolidated cross-cutting contract map (shared schemas/types, exported signatures/APIs, CLI flags, config keys, file ownership, invariants) before detailing tasks, then align every task's `Interfaces` and steps strictly to it.
 3. **Zero chat-history or external local-path dependency:** Write every spec and plan for cold-start execution with zero conversation history. Inline all concrete values, contracts, states, and decisions; never reference local paths outside the repository.
 4. **Explicit cross-task contracts:** Lock exact file paths, exported signatures/types, interfaces, and test assertions in each task's `Interfaces` and steps so tasks never guess neighboring choices.
-5. **Project-native verification gates:** Specify concrete, runnable commands matching the repository's tooling (tests, typecheck, lint, build) and enforce repo-local guardrails.
+5. **Deterministic, single-interpretation steps:** Every task and step must eliminate unpinned design decisions so any executor agent produces consistent behavior — explicitly specify control flow, state transitions, defaults, ordering, failure/error modes, boundary/edge cases, exact literals/copy/schemas, reused repo helpers/patterns, and every affected caller/file. Ban vague placeholders (`TBD`, `"handle edge cases"`, `"add appropriate tests"`, `"update callers as needed"`, `"similar to X"`). Pin decisions concisely: include code/pseudocode only for non-obvious algorithms, formulas, schemas, exact fixtures/copy, or test assertions rather than pasting boilerplate transcripts.
+6. **Project-native verification gates:** Specify concrete, runnable commands with expected pass/fail outcomes matching the repository's tooling (tests, typecheck, lint, build) and enforce repo-local guardrails.
 
 # Verify External Versions, Compatibility, and APIs
 
