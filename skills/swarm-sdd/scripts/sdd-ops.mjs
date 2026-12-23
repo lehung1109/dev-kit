@@ -1005,8 +1005,32 @@ function parseTaskHeadingId(line) {
     end -= 1;
   }
 
-  if (!hasDigit || end === idx) {
+  if (end === idx) {
     return '';
+  }
+
+  if (!hasDigit) {
+    // Allow a single uppercase letter task ID (e.g., `Task R:`, `Task R (Wave 2R):`, `Task A —`)
+    // when immediately terminated by end-of-line or a task-heading delimiter.
+    const isSingleUpper = end === idx + 1 && heading.text.charCodeAt(idx) >= 65 && heading.text.charCodeAt(idx) <= 90;
+
+    if (!isSingleUpper) {
+      return '';
+    }
+
+    let next = end;
+
+    while (next < heading.text.length && isWhitespaceChar(heading.text.charCodeAt(next))) {
+      next += 1;
+    }
+
+    if (next < heading.text.length) {
+      const ch = heading.text[next];
+
+      if (ch !== ':' && ch !== '(' && ch !== '-' && ch !== '–' && ch !== '—') {
+        return '';
+      }
+    }
   }
 
   return heading.text.slice(idx, end);
@@ -1066,7 +1090,9 @@ const PHASE_PREFIXES = [
 function isPhaseIntroHeading(line) {
   const heading = parseHeading(line);
 
-  if (!heading) {
+  // Never treat the top-level H1 document title (e.g., `# Phase 2: ...`) as a phase-intro boundary,
+  // or the entire plan header (Global Constraints + Contract Map) would be dropped from every brief.
+  if (!heading || heading.level < 2) {
     return false;
   }
 
@@ -2065,7 +2091,7 @@ function cmdCommitPackage(
   message,
   files,
   cwd,
-  { allowEmpty = false, contextLines = null } = {},
+  { allowEmpty = false, contextLines = null, summarizeGenerated = false, summarizeDeleted = false } = {},
 ) {
   if (!message || message.trim().length === 0) {
     fail('sdd-ops commit-package: non-empty -m/--message is required', 2);
@@ -2093,7 +2119,12 @@ function cmdCommitPackage(
   const { repoRoot } = resolveWorkspace(planArg, cwd);
   runGit(['add', '--', ...files], repoRoot);
   runGit(['commit', '-m', message], repoRoot);
-  cmdReviewPackage(planArg, baseRef, 'HEAD', undefined, cwd, { allowEmpty, contextLines });
+  cmdReviewPackage(planArg, baseRef, 'HEAD', undefined, cwd, {
+    allowEmpty,
+    contextLines,
+    summarizeGenerated,
+    summarizeDeleted,
+  });
 }
 
 function cmdCleanup(planArg, cwd) {
@@ -2121,8 +2152,8 @@ function main() {
         '  node sdd-ops.mjs setup [-C DIR] PLAN_FILE',
         '  node sdd-ops.mjs workspace [-C DIR] PLAN_FILE',
         '  node sdd-ops.mjs task-brief [-C DIR] PLAN_FILE TASK_ID [OUTFILE]',
-        '  node sdd-ops.mjs review-package [--allow-empty] [--summarize-generated] [--context N] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
-        '  node sdd-ops.mjs commit-package [--allow-empty] [--context N] [-C DIR] PLAN_FILE BASE -m MESSAGE -- FILES...',
+        '  node sdd-ops.mjs review-package [--allow-empty] [--summarize-generated] [--summarize-deleted] [--context N] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
+        '  node sdd-ops.mjs commit-package [--allow-empty] [--summarize-generated] [--summarize-deleted] [--context N] [-C DIR] PLAN_FILE BASE -m MESSAGE -- FILES...',
         '  node sdd-ops.mjs cleanup [-C DIR] PLAN_FILE',
       ].join('\n') + '\n',
     );
@@ -2151,10 +2182,16 @@ function main() {
     ) {
       allowEmpty = true;
       rest = rest.slice(1);
-    } else if (subcommand === 'review-package' && rest[0] === '--summarize-generated') {
+    } else if (
+      (subcommand === 'review-package' || subcommand === 'commit-package') &&
+      rest[0] === '--summarize-generated'
+    ) {
       summarizeGenerated = true;
       rest = rest.slice(1);
-    } else if (subcommand === 'review-package' && rest[0] === '--summarize-deleted') {
+    } else if (
+      (subcommand === 'review-package' || subcommand === 'commit-package') &&
+      rest[0] === '--summarize-deleted'
+    ) {
       summarizeDeleted = true;
       rest = rest.slice(1);
     } else if (
@@ -2208,7 +2245,7 @@ function main() {
 
       if (sepIdx === -1) {
         fail(
-          'usage: sdd-ops.mjs commit-package [--allow-empty] [--context N] [-C DIR] PLAN_FILE BASE -m MESSAGE -- FILES...',
+          'usage: sdd-ops.mjs commit-package [--allow-empty] [--summarize-generated] [--summarize-deleted] [--context N] [-C DIR] PLAN_FILE BASE -m MESSAGE -- FILES...',
           2,
         );
       }
@@ -2230,6 +2267,10 @@ function main() {
           i += 1;
         } else if (arg === '--allow-empty') {
           allowEmpty = true;
+        } else if (arg === '--summarize-generated') {
+          summarizeGenerated = true;
+        } else if (arg === '--summarize-deleted') {
+          summarizeDeleted = true;
         } else if (arg === '--context' || arg === '-U') {
           const parsedContext = Number(preArgs[i + 1]);
 
@@ -2246,7 +2287,7 @@ function main() {
 
       if (positional.length !== 2) {
         fail(
-          'usage: sdd-ops.mjs commit-package [--allow-empty] [--context N] [-C DIR] PLAN_FILE BASE -m MESSAGE -- FILES...',
+          'usage: sdd-ops.mjs commit-package [--allow-empty] [--summarize-generated] [--summarize-deleted] [--context N] [-C DIR] PLAN_FILE BASE -m MESSAGE -- FILES...',
           2,
         );
       }
@@ -2254,6 +2295,8 @@ function main() {
       cmdCommitPackage(positional[0], positional[1], commitMessage, fileArgs, cwd, {
         allowEmpty,
         contextLines,
+        summarizeGenerated,
+        summarizeDeleted,
       });
       break;
     }

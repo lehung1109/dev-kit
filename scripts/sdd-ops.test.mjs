@@ -927,3 +927,120 @@ test('review-package --summarize-deleted collapses large deleted-only files whil
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('setup preserves plan preamble when H1 title starts with Phase and extracts single-letter Task IDs (e.g., Task R)', () => {
+  const repo = initTempRepo();
+
+  try {
+    mkdirSync(join(repo, 'docs', 'plans'), { recursive: true });
+    const planPath = join(repo, 'docs', 'plans', '2026-12-23-phase2.md');
+    writeFileSync(
+      planPath,
+      [
+        '# Phase 2: Multi-Wave Upgrade Plan',
+        '',
+        '## Global Constraints',
+        '- Always keep shared contract intact.',
+        '',
+        '## Consolidated Contract Map',
+        '- Token A = `#112233`',
+        '',
+        '### Task 1: First wave task',
+        'Do task 1.',
+        '',
+        '### Task 5A (Wave 2A — Parallel): Isolated unit',
+        'Do task 5A.',
+        '',
+        '### Task R (Wave 2R — Serial): Registry wiring',
+        'Wire shared registry.',
+        '',
+        '### Task A overview prose that is not a task ID',
+        'Still part of Task R body.',
+        '',
+        '### Task 5B: Downstream unit',
+        'Do task 5B.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const res = runOps(['setup', 'docs/plans/2026-12-23-phase2.md'], repo);
+    assert.equal(res.status, 0, res.stderr);
+    const kv = parseKv(res.stdout);
+
+    assert.equal(kv.TASKS, '1,5A,R,5B');
+    assert.equal(kv.TASK_COUNT, '4');
+
+    const ws = kv.WORKSPACE;
+    const brief5A = readFileSync(join(ws, 'task-5A-brief.md'), 'utf8');
+    assert.ok(brief5A.includes('## Global Constraints'));
+    assert.ok(brief5A.includes('## Consolidated Contract Map'));
+    assert.ok(brief5A.includes('Token A = `#112233`'));
+    assert.ok(brief5A.includes('### Task 5A (Wave 2A — Parallel): Isolated unit'));
+    assert.ok(!brief5A.includes('### Task R (Wave 2R — Serial): Registry wiring'));
+
+    const briefR = readFileSync(join(ws, 'task-R-brief.md'), 'utf8');
+    assert.ok(briefR.includes('## Consolidated Contract Map'));
+    assert.ok(briefR.includes('### Task R (Wave 2R — Serial): Registry wiring'));
+    assert.ok(briefR.includes('Wire shared registry.'));
+    assert.ok(briefR.includes('### Task A overview prose that is not a task ID'));
+    assert.ok(!briefR.includes('### Task 5B: Downstream unit'));
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('commit-package forwards --summarize-deleted and --summarize-generated', () => {
+  const repo = initTempRepo();
+
+  try {
+    mkdirSync(join(repo, 'docs'), { recursive: true });
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    mkdirSync(join(repo, 'out'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'plan.md'), '# Plan\n\n### Task 1: Cleanup\nWork.\n', 'utf8');
+
+    const obsoleteLines = Array.from({ length: 65 }, (_, i) => `export const gone${i + 1} = ${i + 1};`);
+    writeFileSync(join(repo, 'src', 'obsolete.ts'), obsoleteLines.join('\n') + '\n', 'utf8');
+    writeFileSync(join(repo, 'src', 'keep.ts'), 'export const keep = 1;\n', 'utf8');
+    execFileSync('git', ['add', 'src/obsolete.ts', 'src/keep.ts'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'chore: seed files'], { cwd: repo });
+
+    const setupKv = parseKv(runOps(['setup', 'docs/plan.md'], repo).stdout);
+    const baseSha = setupKv.HEAD;
+
+    rmSync(join(repo, 'src', 'obsolete.ts'));
+    writeFileSync(join(repo, 'src', 'keep.ts'), 'export const keep = 2;\n', 'utf8');
+    const srtLines = Array.from({ length: 60 }, (_, i) => `${i + 1}\n00:00:0${i % 10},000 --> 00:00:0${(i % 10) + 1},000\nLine ${i + 1}\n`);
+    writeFileSync(join(repo, 'out', 'track.srt'), srtLines.join('\n'), 'utf8');
+
+    const res = runOps(
+      [
+        'commit-package',
+        '--summarize-deleted',
+        '--summarize-generated',
+        'docs/plan.md',
+        baseSha,
+        '-m',
+        'chore: teardown obsolete module and add subtitle',
+        '--',
+        'src/obsolete.ts',
+        'src/keep.ts',
+        'out/track.srt',
+      ],
+      repo,
+    );
+    assert.equal(res.status, 0, res.stderr);
+    const kv = parseKv(res.stdout);
+
+    assert.equal(kv.COMMITS, '1');
+    assert.equal(kv.SUMMARIZED_DELETED_FILES, '1');
+    assert.equal(kv.SUMMARIZED_GENERATED_FILES, '1');
+
+    const diffBody = readFileSync(kv.DIFF_PATH, 'utf8');
+    assert.ok(diffBody.includes('1|+export const keep = 2;'));
+    assert.ok(diffBody.includes('deleted-file diff lines omitted'));
+    assert.ok(diffBody.includes('generated/data diff lines omitted'));
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
