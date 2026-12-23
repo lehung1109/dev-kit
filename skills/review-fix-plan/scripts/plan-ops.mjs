@@ -23,6 +23,8 @@ const DEFAULT_CHUNK_MAX_LINES = 800;
 const DEFAULT_CHUNK_MAX_BYTES = 44000;
 const INLINE_DIFF_MAX_LINES = 180;
 const INLINE_DIFF_MAX_BYTES = 12000;
+const FRESH_RESET_DIFF_MAX_LINES = 200;
+const FRESH_RESET_DIFF_MAX_BYTES = 20000;
 const REPO_INDEX_MAX_FILE_LINES = 260;
 const REPO_INDEX_MAX_SYMBOLS_PER_FILE = 16;
 const REPO_INDEX_MAX_TOC_LINES = 70;
@@ -769,7 +771,8 @@ function containsWholeToken(haystackLower, needleLower) {
 
 function extractSkillDomainTokens(text) {
   const fileTokens = new Set();
-  const identTokens = new Set();
+  const snakeTokens = new Set();
+  const camelTokens = new Set();
   let i = 0;
 
   while (i < text.length) {
@@ -832,6 +835,12 @@ function extractSkillDomainTokens(text) {
 
       if (!raw.includes('/') && !raw.includes('.') && !raw.includes('-')) {
         const hasUnderscore = raw.includes('_') && raw.length >= 6 && !raw.startsWith('_');
+
+        if (hasUnderscore) {
+          snakeTokens.add(lower);
+          continue;
+        }
+
         let hasUpper = false;
         let hasLower = false;
 
@@ -845,10 +854,8 @@ function extractSkillDomainTokens(text) {
           }
         }
 
-        const isCamelOrPascal = raw.length >= 6 && hasUpper && hasLower;
-
-        if (hasUnderscore || isCamelOrPascal) {
-          identTokens.add(lower);
+        if (raw.length >= 6 && hasUpper && hasLower) {
+          camelTokens.add(lower);
         }
       }
     } else {
@@ -856,7 +863,7 @@ function extractSkillDomainTokens(text) {
     }
   }
 
-  return { fileTokens, identTokens };
+  return { fileTokens, snakeTokens, camelTokens };
 }
 
 function loadAgentsSkillContextMap(repoRoot) {
@@ -932,25 +939,40 @@ function partitionRepoRules(repoRules, planText, specText, repoRoot = null) {
       const skillText = existsSync(skillAbs) ? readUtf8TextIfNotBinary(skillAbs) : null;
       const desc = skillText ? extractFrontmatterDescription(skillText) : '';
       const agentsLine = agentsMap.get(lower) || '';
-      const { fileTokens, identTokens } = extractSkillDomainTokens(`${desc}\n${agentsLine}`);
+      const { fileTokens, snakeTokens, camelTokens } = extractSkillDomainTokens(`${desc}\n${agentsLine}`);
 
       let fileHits = 0;
-      let totalHits = 0;
+      let snakeHits = 0;
+      let camelHits = 0;
 
       for (const tok of fileTokens) {
         if (containsWholeToken(corpus, tok)) {
           fileHits += 1;
-          totalHits += 1;
         }
       }
 
-      for (const tok of identTokens) {
+      for (const tok of snakeTokens) {
         if (containsWholeToken(corpus, tok)) {
-          totalHits += 1;
+          snakeHits += 1;
         }
       }
 
-      if (totalHits >= 2 || (fileHits >= 1 && identTokens.size === 0)) {
+      for (const tok of camelTokens) {
+        if (containsWholeToken(corpus, tok)) {
+          camelHits += 1;
+        }
+      }
+
+      const totalHits = fileHits + snakeHits + camelHits;
+
+      if (fileTokens.size > 0) {
+        if (
+          (fileHits >= 1 && (totalHits >= 2 || (snakeTokens.size === 0 && camelTokens.size === 0))) ||
+          (fileHits === 0 && snakeHits >= 2)
+        ) {
+          matched = true;
+        }
+      } else if (totalHits >= 2 || (snakeHits >= 1 && camelTokens.size === 0)) {
         matched = true;
       }
     }
@@ -1812,7 +1834,7 @@ function buildRepoIndex(planText, planRelPosix, specInfo, repoRoot) {
   // Pass 2: always emit every file row first, then allocate remaining symbol budget fairly
   // across all code files via round-robin so early scripts never starve later modules.
   const takeCounts = new Array(records.length).fill(0);
-  let symbolBudget = Math.max(0, REPO_INDEX_MAX_FILE_LINES - 1 - records.length);
+  let symbolBudget = Math.max(0, REPO_INDEX_MAX_FILE_LINES - 2 - records.length);
 
   while (symbolBudget > 0) {
     let progressed = false;
@@ -1832,7 +1854,10 @@ function buildRepoIndex(planText, planRelPosix, specInfo, repoRoot) {
     }
   }
 
-  const outLines = ['Exists | Lines | Bytes | Path'];
+  const outLines = [
+    `# Repo Root: ${posixRoot} (prepend to relative paths when calling read_file)`,
+    'Exists | Lines | Bytes | Path',
+  ];
 
   for (let i = 0; i < records.length; i += 1) {
     const rec = records[i];
@@ -2010,11 +2035,11 @@ function printHeadScopeCheck(repoRoot, sinceHead, currentHead, scratchDir, planR
   process.stdout.write(`HEAD_OVERLAPS_SCOPE=${overlaps}\n`);
 }
 
-function parseHunkNewStart(hunkHeader) {
+function parseHunkNewSpan(hunkHeader) {
   const plusIdx = hunkHeader.indexOf(' +');
 
   if (plusIdx === -1) {
-    return -1;
+    return null;
   }
 
   const idx = plusIdx + 2;
@@ -2025,10 +2050,148 @@ function parseHunkNewStart(hunkHeader) {
   }
 
   if (end === idx) {
-    return -1;
+    return null;
   }
 
-  return Number(hunkHeader.slice(idx, end));
+  const start = Number(hunkHeader.slice(idx, end));
+  let count = 1;
+
+  if (hunkHeader[end] === ',') {
+    const countStart = end + 1;
+    let countEnd = countStart;
+
+    while (countEnd < hunkHeader.length && isAsciiDigit(hunkHeader.charCodeAt(countEnd))) {
+      countEnd += 1;
+    }
+
+    if (countEnd > countStart) {
+      count = Number(hunkHeader.slice(countStart, countEnd));
+    }
+  }
+
+  return { start, end: count > 0 ? start + count - 1 : start };
+}
+
+function parseHunkNewStart(hunkHeader) {
+  const span = parseHunkNewSpan(hunkHeader);
+  return span ? span.start : -1;
+}
+
+function extractChangedPlanHeadings(diffOut, planText) {
+  if (!diffOut) {
+    return '';
+  }
+
+  const rawLines = planText.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+  const fence = { in: false, ch: '', len: 0 };
+  const headings = [];
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i];
+    stepCodeFence(line, fence);
+
+    if (fence.in) {
+      continue;
+    }
+
+    const parsed = parseHeading(line);
+
+    if (parsed && (parsed.level === 2 || parsed.level === 3)) {
+      const label = parsed.text.length > 60 ? `${parsed.text.slice(0, 57)}...` : parsed.text;
+      headings.push({ line: i + 1, label: `L${i + 1}: ${label}` });
+    }
+  }
+
+  if (headings.length === 0) {
+    return '';
+  }
+
+  const hitIndices = new Set();
+
+  for (const rawLine of diffOut.split('\n')) {
+    if (!rawLine.startsWith('@@ ')) {
+      continue;
+    }
+
+    const span = parseHunkNewSpan(rawLine);
+
+    if (!span) {
+      continue;
+    }
+
+    let enclosingIdx = -1;
+
+    for (let i = 0; i < headings.length; i += 1) {
+      const hLine = headings[i].line;
+
+      if (hLine <= span.start) {
+        enclosingIdx = i;
+      } else if (hLine <= span.end) {
+        hitIndices.add(i);
+      } else {
+        break;
+      }
+    }
+
+    if (enclosingIdx >= 0) {
+      hitIndices.add(enclosingIdx);
+    }
+  }
+
+  const ordered = Array.from(hitIndices)
+    .sort((a, b) => a - b)
+    .map((idx) => headings[idx].label);
+
+  if (ordered.length === 0) {
+    return '';
+  }
+
+  const selected = [];
+  let totalLen = 0;
+
+  for (const item of ordered) {
+    const sep = selected.length > 0 ? 2 : 0;
+
+    if (selected.length >= 12 || (selected.length > 0 && totalLen + sep + item.length > 300)) {
+      selected.push(`+${ordered.length - selected.length} more`);
+      break;
+    }
+
+    selected.push(item);
+    totalLen += sep + item.length;
+  }
+
+  return selected.join('; ');
+}
+
+function loadExistingSpecFromIndex(scratchDir, repoRoot) {
+  const indexPath = join(scratchDir, 'repo-index.txt');
+
+  if (!existsSync(indexPath) || !statSync(indexPath).isFile()) {
+    return null;
+  }
+
+  const lines = readFileSync(indexPath, 'utf8').split('\n');
+
+  for (const rawLine of lines) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+
+    if (line.startsWith('## Spec Line Map (') && line.endsWith(')')) {
+      const relPosix = line.slice('## Spec Line Map ('.length, -1).trim();
+
+      if (relPosix.length === 0) {
+        return null;
+      }
+
+      const absPath = join(repoRoot, relPosix);
+
+      if (existsSync(absPath) && statSync(absPath).isFile()) {
+        return { absPath, relPosix };
+      }
+    }
+  }
+
+  return null;
 }
 
 function annotateDiffWithLineNumbers(diffOut) {
@@ -2487,6 +2650,7 @@ function cmdDiff(args) {
   let iter = null;
   let fixReportPath = null;
   let sinceHead = null;
+  let specOverride = null;
   const positional = [];
 
   for (let i = 0; i < args.length; i += 1) {
@@ -2499,6 +2663,9 @@ function cmdDiff(args) {
     } else if ((args[i] === '--since-head' || args[i] === '--expect-head') && i + 1 < args.length) {
       sinceHead = args[i + 1].trim();
       i += 1;
+    } else if (args[i] === '--spec' && i + 1 < args.length) {
+      specOverride = args[i + 1];
+      i += 1;
     } else {
       positional.push(args[i]);
     }
@@ -2506,7 +2673,7 @@ function cmdDiff(args) {
 
   if (positional.length < 2 || !Number.isInteger(iter) || iter < 1) {
     fail(
-      'Usage: plan-ops.mjs diff <plan-path> <scratch-dir> --iter <N> [--fix-report <path>] [--since-head <sha>]',
+      'Usage: plan-ops.mjs diff <plan-path> <scratch-dir> --iter <N> [--fix-report <path>] [--since-head <sha>] [--spec <spec-path>]',
       2,
     );
   }
@@ -2552,12 +2719,55 @@ function cmdDiff(args) {
   copyFileSync(planAbs, nextBeforePath);
 
   const planText = readFileSync(planAbs, 'utf8');
+  const rawPlanLines = planText.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
   const planLines = countExactLines(planText);
   const planBytes = Buffer.byteLength(planText, 'utf8');
   const planChunks = computeSafeChunkRanges(planText);
   const diffLines = countExactLines(diffContent);
   const diffBytes = Buffer.byteLength(diffContent, 'utf8');
   const diffChunks = computeSafeChunkRanges(diffContent);
+  const diffCompactForFreshReset = diffLines <= FRESH_RESET_DIFF_MAX_LINES && diffBytes <= FRESH_RESET_DIFF_MAX_BYTES;
+  const diffChangedHeadings = extractChangedPlanHeadings(diffRes.stdout, planText);
+
+  let specResolved = null;
+
+  if (specOverride) {
+    const specAbs = isAbsolute(specOverride) ? resolve(specOverride) : resolve(cwd, specOverride);
+
+    if (existsSync(specAbs) && statSync(specAbs).isFile()) {
+      const realSpec = toPosixPath(realpathSync(specAbs));
+      const cmpSpec = process.platform === 'win32' ? realSpec.toLowerCase() : realSpec;
+      const relSpec = cmpSpec.startsWith(rootPrefix) ? realSpec.slice(posixRoot.length + 1) : realSpec;
+      specResolved = { absPath: specAbs, relPosix: relSpec };
+    }
+  } else {
+    specResolved =
+      loadExistingSpecFromIndex(scratchDir, repoRoot) ||
+      extractLinkedSpec(rawPlanLines, repoRoot, planAbs, planRelPosix);
+  }
+
+  let specInfo = null;
+
+  if (specResolved) {
+    const specText = readUtf8TextIfNotBinary(specResolved.absPath);
+
+    if (specText !== null) {
+      specInfo = {
+        absPath: specResolved.absPath,
+        relPosix: specResolved.relPosix,
+        text: specText,
+        lines: countExactLines(specText),
+        bytes: Buffer.byteLength(specText, 'utf8'),
+        chunks: computeSafeChunkRanges(specText),
+      };
+    }
+  }
+
+  const refreshedIndexContent = buildRepoIndex(planText, planRelPosix, specInfo, repoRoot);
+  const repoIndexPath = join(scratchDir, 'repo-index.txt');
+  writeFileSync(repoIndexPath, refreshedIndexContent, 'utf8');
+  const repoIndexLines = countExactLines(refreshedIndexContent);
+  const repoIndexBytes = Buffer.byteLength(refreshedIndexContent, 'utf8');
   const baseline = getGitBaseline(repoRoot);
 
   process.stdout.write(`PLAN_SHA256=${sha256File(planAbs)}\n`);
@@ -2568,7 +2778,13 @@ function cmdDiff(args) {
   process.stdout.write(`DIFF_LINES=${diffLines}\n`);
   process.stdout.write(`DIFF_BYTES=${diffBytes}\n`);
   process.stdout.write(`DIFF_CHUNKS=${diffChunks}\n`);
+  process.stdout.write(`DIFF_COMPACT_FOR_FRESH_RESET=${diffCompactForFreshReset}\n`);
+  process.stdout.write(`DIFF_CHANGED_HEADINGS=${diffChangedHeadings}\n`);
   process.stdout.write(`NEXT_BEFORE_SNAPSHOT=${toPosixPath(nextBeforePath)}\n`);
+  process.stdout.write(`REPO_INDEX_PATH=${toPosixPath(repoIndexPath)}\n`);
+  process.stdout.write(`REPO_INDEX_LINES=${repoIndexLines}\n`);
+  process.stdout.write(`REPO_INDEX_BYTES=${repoIndexBytes}\n`);
+  process.stdout.write('REPO_INDEX_REFRESHED=true\n');
 
   if (fixReportPath) {
     const reportAbs = isAbsolute(fixReportPath) ? resolve(fixReportPath) : resolve(cwd, fixReportPath);

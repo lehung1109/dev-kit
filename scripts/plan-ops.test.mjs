@@ -686,3 +686,106 @@ test('setup condenses multi-line signatures, TS type fields, Python CLI flags/co
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('setup avoids CamelCase brand false positives in skill matching, writes Repo Root header, and diff refreshes repo-index + emits changed headings', () => {
+  const repo = initTempRepo();
+  const scratch = mkdtempSync(join(tmpdir(), 'plan-ops-scratch-'));
+
+  try {
+    mkdirSync(join(repo, '.agents', 'skills', 'publishing-episodes'), { recursive: true });
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    mkdirSync(join(repo, 'docs', 'superpowers', 'plans'), { recursive: true });
+    mkdirSync(join(repo, 'docs', 'superpowers', 'specs'), { recursive: true });
+
+    writeFileSync(
+      join(repo, 'AGENTS.md'),
+      '- Publishing skill: `.agents/skills/publishing-episodes/SKILL.md`, `scripts/publish_ops.py`, and `channels_config.json` (YouTube/Facebook/TikTok).\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(repo, '.agents', 'skills', 'publishing-episodes', 'SKILL.md'),
+      [
+        '---',
+        'name: publishing-episodes',
+        'description: Use when publishing or scheduling episodes across YouTube, Facebook, and TikTok.',
+        '---',
+        '# Publishing',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(join(repo, 'src', 'a.ts'), 'export const A = 1;\n', 'utf8');
+    writeFileSync(join(repo, 'src', 'b.ts'), 'export function addedHelper(x: string): string { return x; }\n', 'utf8');
+    writeFileSync(
+      join(repo, 'docs', 'superpowers', 'specs', 'demo-spec.md'),
+      '# Spec\n\n## 1. Contract\nYouTube and TikTok format specs.\n',
+      'utf8',
+    );
+
+    const planRel = 'docs/superpowers/plans/demo-plan.md';
+    writeFileSync(
+      join(repo, planRel),
+      [
+        '# Demo Plan',
+        '',
+        '**Spec:** `docs/superpowers/specs/demo-spec.md`',
+        '',
+        '### Task 1: Build assets',
+        '- Prepare YouTube and TikTok metadata for `src/a.ts`.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const setupRes = runOps(['setup', planRel, scratch], repo);
+    assert.equal(setupRes.status, 0, setupRes.stderr);
+    const setupKv = parseKv(setupRes.stdout);
+
+    // Brand-only CamelCase tokens (YouTube, TikTok) must NOT trigger a skill that declares concrete script/config files with 0 hits.
+    assert.deepEqual(setupKv.REPO_RULES_REFERENCED.split(','), ['AGENTS.md']);
+    assert.deepEqual(setupKv.REPO_RULES_OTHER.split(','), ['.agents/skills/publishing-episodes/SKILL.md']);
+
+    const indexBefore = readFileSync(join(scratch, 'repo-index.txt'), 'utf8');
+    assert.ok(indexBefore.startsWith('# Repo Root: '), indexBefore);
+    assert.ok(!indexBefore.includes('src/b.ts'), indexBefore);
+
+    // Simulate fixer adding a new Task 2 referencing src/b.ts and shifting line numbers.
+    writeFileSync(
+      join(repo, planRel),
+      [
+        '# Demo Plan',
+        '',
+        '**Spec:** `docs/superpowers/specs/demo-spec.md`',
+        '',
+        '## Added Overview',
+        '- Extra context line.',
+        '',
+        '### Task 1: Build assets',
+        '- Prepare YouTube and TikTok metadata for `src/a.ts`.',
+        '',
+        '### Task 2: Wire helper',
+        '- Call `addedHelper` in `src/b.ts`.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const diffRes = runOps(['diff', planRel, scratch, '--iter', '1'], repo);
+    assert.equal(diffRes.status, 0, diffRes.stderr);
+    const diffKv = parseKv(diffRes.stdout);
+
+    assert.equal(diffKv.REPO_INDEX_REFRESHED, 'true');
+    assert.equal(diffKv.DIFF_COMPACT_FOR_FRESH_RESET, 'true');
+    assert.ok(diffKv.DIFF_CHANGED_HEADINGS.includes('Added Overview'), diffKv.DIFF_CHANGED_HEADINGS);
+    assert.ok(diffKv.DIFF_CHANGED_HEADINGS.includes('Task 2: Wire helper'), diffKv.DIFF_CHANGED_HEADINGS);
+
+    const indexAfter = readFileSync(join(scratch, 'repo-index.txt'), 'utf8');
+    assert.ok(indexAfter.includes('true | 1 | 61 | src/b.ts'), indexAfter);
+    assert.ok(indexAfter.includes('L8: ### Task 1: Build assets'), indexAfter);
+    assert.ok(indexAfter.includes('L11: ### Task 2: Wire helper'), indexAfter);
+    assert.ok(indexAfter.includes('## Spec Line Map (docs/superpowers/specs/demo-spec.md)'), indexAfter);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
