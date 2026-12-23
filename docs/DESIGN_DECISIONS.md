@@ -1,6 +1,12 @@
 # Dev Kit Architecture Decisions & Rejected Optimizations
 
-This document records optimization ideas that were evaluated against production Antigravity Swarm telemetry and **explicitly rejected**. Do not re-propose or re-introduce them in future reviews, specs, or refactors.
+This document records core design principles and optimization ideas that were evaluated against production Antigravity Swarm telemetry and **explicitly rejected**. Do not violate these principles or re-propose rejected optimizations in future reviews, specs, or refactors.
+
+## Core Design Principles
+
+### 1. Keep `dev-kit` Strictly Project-Agnostic (Multi-Project Portability)
+- **Decision:** Every skill (`skills/**`), reference guardrail, helper script, and global rule (`rules/AGENTS.md`) in `dev-kit` must remain generic and reusable across diverse projects and tech stacks. Never hardcode single-project directories, filenames, domain workflows, or project-specific traps into `dev-kit`.
+- **Rationale:** `dev-kit` is installed globally across many repositories. Project-specific optimizations bloat context and create noise or false assumptions in unrelated codebases. Distill telemetry findings into universal orchestration/verification patterns in `dev-kit`, and keep domain-specific rules inside each consumer repository's own `AGENTS.md`, `.agents/skills/`, or runtime `<workspace>/project-conventions.md`.
 
 ## Rejected Optimizations (Do Not Re-Propose)
 

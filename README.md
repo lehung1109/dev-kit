@@ -116,8 +116,9 @@ node --test scripts/sdd-ops.test.mjs scripts/plan-ops.test.mjs
 
 ## Architecture Decisions & Rejected Optimizations
 
-Recorded in [docs/DESIGN_DECISIONS.md](./docs/DESIGN_DECISIONS.md) so future reviews and refactors do not repeat proven-ineffective changes:
+Recorded in [docs/DESIGN_DECISIONS.md](./docs/DESIGN_DECISIONS.md) (and enforced for repo sessions via `.agents/rules/dev-kit-repo.md`) so future reviews and refactors stay portable and do not repeat proven-ineffective changes:
 
+- **Keep `dev-kit` strictly project-agnostic:** Skills, guardrails, helper scripts, and `rules/AGENTS.md` are shared across many repositories — generalize telemetry findings into universal patterns and keep single-project rules inside each consumer repo's own `AGENTS.md` / `.agents/skills/` / `<workspace>/project-conventions.md`.
 - **Do NOT default or auto-switch Swarm Coordinators to Gemini Helium (High):** Keep the coordinator on the user's chosen session model; never auto-downgrade it at startup.
 - **Do NOT use cross-conversation `fork` / `rev-base` primers:** Empirical Antigravity Swarm telemetry proved `swarm add(..., fork: ...)` yields no KV-cache reuse across conversations; rely on same-conversation diff-first resume instead.
 

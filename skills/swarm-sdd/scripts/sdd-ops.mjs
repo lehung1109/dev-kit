@@ -1703,6 +1703,7 @@ function splitDiffFileSections(annotatedDiff) {
         lines: [line],
         added: 0,
         removed: 0,
+        deleted: false,
       };
       continue;
     }
@@ -1715,6 +1716,8 @@ function splitDiffFileSections(annotatedDiff) {
 
     if (line.startsWith('+++ b/')) {
       current.file = line.slice('+++ b/'.length).trim();
+    } else if (line === '+++ /dev/null') {
+      current.deleted = true;
     } else if (line.startsWith('-|-')) {
       current.removed += 1;
     } else {
@@ -1733,19 +1736,34 @@ function splitDiffFileSections(annotatedDiff) {
   return sections;
 }
 
-function summarizeGeneratedDiff(annotatedDiff) {
+function summarizeDiffSections(
+  annotatedDiff,
+  { summarizeGenerated = false, summarizeDeleted = false } = {},
+) {
   const sections = splitDiffFileSections(annotatedDiff);
 
   if (sections.length === 0) {
-    return { diffText: '', summarizedStats: new Map(), summarizedCount: 0 };
+    return { diffText: '', summarizedStats: new Map(), summarizedGeneratedCount: 0, summarizedDeletedCount: 0 };
   }
 
   const outLines = [];
   const summarizedStats = new Map();
-  let summarizedCount = 0;
+  let summarizedGeneratedCount = 0;
+  let summarizedDeletedCount = 0;
 
   for (const section of sections) {
-    if (isGeneratedOrDataArtifact(section.file) && section.lines.length > GENERATED_SUMMARY_MIN_LINES) {
+    const collapseGenerated =
+      summarizeGenerated &&
+      isGeneratedOrDataArtifact(section.file) &&
+      section.lines.length > GENERATED_SUMMARY_MIN_LINES;
+    const collapseDeleted =
+      !collapseGenerated &&
+      summarizeDeleted &&
+      section.deleted &&
+      section.added === 0 &&
+      section.lines.length > GENERATED_SUMMARY_MIN_LINES;
+
+    if (collapseGenerated || collapseDeleted) {
       const firstHunkIdx = section.lines.findIndex((l) => l.startsWith('@@ '));
       const headerEnd = firstHunkIdx >= 0 ? firstHunkIdx + 1 : Math.min(4, section.lines.length);
       const headerLines = section.lines.slice(0, headerEnd);
@@ -1754,14 +1772,28 @@ function summarizeGeneratedDiff(annotatedDiff) {
       if (bodyLines.length > GENERATED_SUMMARY_HEAD_LINES + GENERATED_SUMMARY_TAIL_LINES + 2) {
         const omittedCount =
           bodyLines.length - GENERATED_SUMMARY_HEAD_LINES - GENERATED_SUMMARY_TAIL_LINES;
+        const marker = collapseGenerated
+          ? `... [${omittedCount} generated/data diff lines omitted; inspect ${section.file} on disk if needed] ...`
+          : `... [${omittedCount} deleted-file diff lines omitted; inspect prior commit via git show if needed] ...`;
+
         outLines.push(
           ...headerLines,
           ...bodyLines.slice(0, GENERATED_SUMMARY_HEAD_LINES),
-          `... [${omittedCount} generated/data diff lines omitted; inspect ${section.file} on disk if needed] ...`,
+          marker,
           ...bodyLines.slice(-GENERATED_SUMMARY_TAIL_LINES),
         );
-        summarizedStats.set(section.file, { added: section.added, removed: section.removed });
-        summarizedCount += 1;
+        summarizedStats.set(section.file, {
+          added: section.added,
+          removed: section.removed,
+          reason: collapseGenerated ? 'generated' : 'deleted',
+        });
+
+        if (collapseGenerated) {
+          summarizedGeneratedCount += 1;
+        } else {
+          summarizedDeletedCount += 1;
+        }
+
         continue;
       }
     }
@@ -1769,7 +1801,12 @@ function summarizeGeneratedDiff(annotatedDiff) {
     outLines.push(...section.lines);
   }
 
-  return { diffText: outLines.join('\n'), summarizedStats, summarizedCount };
+  return {
+    diffText: outLines.join('\n'),
+    summarizedStats,
+    summarizedGeneratedCount,
+    summarizedDeletedCount,
+  };
 }
 
 function buildDiffIndexEntries(annotatedDiff, summarizedStats = new Map()) {
@@ -1799,6 +1836,7 @@ function buildDiffIndexEntries(annotatedDiff, summarizedStats = new Map()) {
         added: 0,
         removed: 0,
         summarized: false,
+        summarizedReason: null,
       };
       continue;
     }
@@ -1832,6 +1870,7 @@ function buildDiffIndexEntries(annotatedDiff, summarizedStats = new Map()) {
       entry.added = original.added;
       entry.removed = original.removed;
       entry.summarized = true;
+      entry.summarizedReason = original.reason;
     }
   }
 
@@ -1844,7 +1883,7 @@ function cmdReviewPackage(
   headRef,
   outArg,
   cwd,
-  { allowEmpty = false, contextLines = null, summarizeGenerated = false } = {},
+  { allowEmpty = false, contextLines = null, summarizeGenerated = false, summarizeDeleted = false } = {},
 ) {
   const resolvedHeadRef = headRef || 'HEAD';
   const { workspace, repoRoot } = resolveWorkspace(planArg, cwd);
@@ -1916,9 +1955,19 @@ function cmdReviewPackage(
   const statOut = runGit(['diff', '--stat', `${baseFull}..${headFull}`], repoRoot).stdout;
   const diffOut = runGit(['diff', `-U${resolvedContext}`, `${baseFull}..${headFull}`], repoRoot).stdout;
   const annotatedDiff = annotateDiffWithLineNumbers(diffOut);
-  const { diffText: finalDiffText, summarizedStats, summarizedCount } = summarizeGenerated
-    ? summarizeGeneratedDiff(annotatedDiff)
-    : { diffText: annotatedDiff.trimEnd(), summarizedStats: new Map(), summarizedCount: 0 };
+  const {
+    diffText: finalDiffText,
+    summarizedStats,
+    summarizedGeneratedCount,
+    summarizedDeletedCount,
+  } = summarizeGenerated || summarizeDeleted
+    ? summarizeDiffSections(annotatedDiff, { summarizeGenerated, summarizeDeleted })
+    : {
+        diffText: annotatedDiff.trimEnd(),
+        summarizedStats: new Map(),
+        summarizedGeneratedCount: 0,
+        summarizedDeletedCount: 0,
+      };
   const trimmedDiff = finalDiffText.trimEnd();
   const diffEntries = buildDiffIndexEntries(trimmedDiff, summarizedStats);
 
@@ -1951,11 +2000,14 @@ function cmdReviewPackage(
     const indexLines = diffEntries.map((entry) => {
       const startLine = diffBaseLine + entry.startOffset;
       const endLine = diffBaseLine + entry.endOffset;
-      const tag = entry.summarized
-        ? ' [generated/data, summarized]'
-        : isGeneratedOrDataArtifact(entry.file)
-          ? ' [generated/data]'
-          : '';
+      const tag =
+        entry.summarizedReason === 'generated'
+          ? ' [generated/data, summarized]'
+          : entry.summarizedReason === 'deleted'
+            ? ' [deleted, summarized]'
+            : isGeneratedOrDataArtifact(entry.file)
+              ? ' [generated/data]'
+              : '';
       return `- \`${entry.file}\` (+${entry.added}/-${entry.removed})${tag}: L${startLine}-L${endLine}`;
     });
 
@@ -1997,7 +2049,11 @@ function cmdReviewPackage(
   ];
 
   if (summarizeGenerated) {
-    outputLines.push(`SUMMARIZED_GENERATED_FILES=${summarizedCount}`);
+    outputLines.push(`SUMMARIZED_GENERATED_FILES=${summarizedGeneratedCount}`);
+  }
+
+  if (summarizeDeleted) {
+    outputLines.push(`SUMMARIZED_DELETED_FILES=${summarizedDeletedCount}`);
   }
 
   process.stdout.write(`${outputLines.join('\n')}\n`);
@@ -2078,6 +2134,7 @@ function main() {
   let cwd = process.cwd();
   let allowEmpty = false;
   let summarizeGenerated = false;
+  let summarizeDeleted = false;
   let contextLines = null;
 
   while (rest.length > 0) {
@@ -2096,6 +2153,9 @@ function main() {
       rest = rest.slice(1);
     } else if (subcommand === 'review-package' && rest[0] === '--summarize-generated') {
       summarizeGenerated = true;
+      rest = rest.slice(1);
+    } else if (subcommand === 'review-package' && rest[0] === '--summarize-deleted') {
+      summarizeDeleted = true;
       rest = rest.slice(1);
     } else if (
       (subcommand === 'review-package' || subcommand === 'commit-package') &&
@@ -2132,7 +2192,7 @@ function main() {
     case 'review-package':
       if (rest.length < 2 || rest.length > 4) {
         fail(
-          'usage: sdd-ops.mjs review-package [--allow-empty] [--summarize-generated] [--context N] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
+          'usage: sdd-ops.mjs review-package [--allow-empty] [--summarize-generated] [--summarize-deleted] [--context N] [-C DIR] PLAN_FILE BASE [HEAD] [OUTFILE]',
           2,
         );
       }
@@ -2140,6 +2200,7 @@ function main() {
         allowEmpty,
         contextLines,
         summarizeGenerated,
+        summarizeDeleted,
       });
       break;
     case 'commit-package': {

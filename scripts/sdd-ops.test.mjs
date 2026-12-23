@@ -869,3 +869,61 @@ test('review-package --summarize-generated collapses large generated/data diffs 
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('review-package --summarize-deleted collapses large deleted-only files while keeping modified code and small deletions verbatim', () => {
+  const repo = initTempRepo();
+
+  try {
+    mkdirSync(join(repo, 'docs'), { recursive: true });
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(repo, 'docs', 'plan.md'), '# Plan\n\n### Task 1: Teardown\nWork.\n', 'utf8');
+
+    const obsoleteLines = Array.from({ length: 65 }, (_, i) => `export const old${i + 1} = ${i + 1};`);
+    writeFileSync(join(repo, 'src', 'obsolete.ts'), obsoleteLines.join('\n') + '\n', 'utf8');
+    writeFileSync(join(repo, 'src', 'tiny-old.ts'), 'export const tiny = 1;\nexport const tiny2 = 2;\n', 'utf8');
+    writeFileSync(join(repo, 'src', 'active.ts'), 'export const keep = 1;\n', 'utf8');
+    execFileSync('git', ['add', 'src/obsolete.ts', 'src/tiny-old.ts', 'src/active.ts'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'chore: seed obsolete and active modules'], { cwd: repo });
+
+    const setupKv = parseKv(runOps(['setup', 'docs/plan.md'], repo).stdout);
+    const baseSha = setupKv.HEAD;
+
+    rmSync(join(repo, 'src', 'obsolete.ts'));
+    rmSync(join(repo, 'src', 'tiny-old.ts'));
+    writeFileSync(join(repo, 'src', 'active.ts'), 'export const keep = 2;\nexport const added = 3;\n', 'utf8');
+    execFileSync('git', ['add', '-A', 'src'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'refactor: remove obsolete modules and update active'], { cwd: repo });
+
+    const fullKv = parseKv(runOps(['review-package', 'docs/plan.md', baseSha, 'HEAD'], repo).stdout);
+    const sumRes = runOps(
+      ['review-package', '--summarize-deleted', 'docs/plan.md', baseSha, 'HEAD'],
+      repo,
+    );
+    assert.equal(sumRes.status, 0, sumRes.stderr);
+    const sumKv = parseKv(sumRes.stdout);
+
+    assert.equal(sumKv.SUMMARIZED_DELETED_FILES, '1');
+    assert.ok(Number(sumKv.LINES) < Number(fullKv.LINES) - 40);
+
+    const diffBody = readFileSync(sumKv.DIFF_PATH, 'utf8');
+    const diffLines = diffBody.trimEnd().split('\n');
+    assert.equal(Number(sumKv.LINES), diffLines.length);
+
+    // Modified file and small deleted file remain verbatim.
+    assert.ok(diffBody.includes('2|+export const added = 3;'));
+    assert.ok(diffBody.includes('-|-export const tiny2 = 2;'));
+
+    // Large deleted file is summarized with omission marker and exact Diff Index stats.
+    assert.ok(diffBody.includes('deleted-file diff lines omitted; inspect prior commit via git show if needed'));
+
+    const obsoleteEntry = diffLines.find((l) => l.startsWith('- `src/obsolete.ts` '));
+    assert.ok(obsoleteEntry, 'Missing Diff Index entry for src/obsolete.ts');
+    assert.match(obsoleteEntry, /^- `src\/obsolete\.ts` \(\+0\/-65\) \[deleted, summarized\]: L\d+-L\d+$/);
+
+    const tinyEntry = diffLines.find((l) => l.startsWith('- `src/tiny-old.ts` '));
+    assert.ok(tinyEntry, 'Missing Diff Index entry for src/tiny-old.ts');
+    assert.match(tinyEntry, /^- `src\/tiny-old\.ts` \(\+0\/-2\): L\d+-L\d+$/);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
