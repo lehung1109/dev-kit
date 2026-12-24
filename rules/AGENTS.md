@@ -65,13 +65,22 @@ When designing, writing, refactoring, or reviewing code:
 3. **Ground in verified facts:** Inspect real repo files, definitions, schemas, or official docs before relying on any symbol, config, API, or behavior — never fabricate.
 4. **Verify with real evidence:** Confirm safety via call-site checks and real project gates (tests, typecheck, lint, build); state explicitly anything not verified.
 
+# Explicit, Self-Documenting Naming
+
+When naming functions, parameters, types, variables, and fields (deferring to existing repo conventions or external API contracts):
+
+1. **State the subject clearly:** Standalone functions, parameters, and variables must clarify *what* entity or role they represent — e.g., `updateRecord(recordId)` or `closeSession(sessionId)` over vague `update(id)`, `handle(data)`, or `process(item)`. Omit redundant qualifiers when an enclosing type or receiver already supplies the context (e.g., `session.close()`, `record.id`).
+2. **Avoid cryptic abbreviations:** Spell out identifiers (`config`, `response`, `error`, `value`, `index`, `previous`, `callback`) instead of ad-hoc truncations (`cfg`, `res`, `err`, `val`, `idx`, `prev`, `cb`) or unexplained single-letter names (`d`, `e`, `v`, `x`), including in short callbacks.
+3. **Make units and booleans explicit:** Encode units or semantics on ambiguous primitives (`timeoutMs`, `maxBytes`, `delaySeconds`) and clear predicates on booleans (`isEnabled`, `hasAccess`, `shouldRetry`).
+4. **Pragmatic exceptions:** Standard industry acronyms (`id`, `url`, `api`, `http`, `json`, `min`, `max`, `ms`), pure numeric loop counters (`i`, `j`) or math coordinates (`x`, `y`), and existing repo conventions or external API contracts outside the edit scope.
+
 # Readable Code Formatting and Purposeful Comments
 
 When writing or refactoring code (deferring to active repo formatter/linter configs on conflicts):
 
 1. **Separate logical phases:** Add a blank line between setup/declarations and control flow (`if`/`switch`/`for`/`while`/`try`), and before final `return`/`throw` after multi-line logic.
 2. **JSX/TSX breathing room:** Separate distinct or multi-line sibling elements and consecutive `{...}` blocks with a blank line; keep tightly coupled short leaf siblings compact (`<h2>`+`<p>`, `<label>`+`<input>`, grouped actions). Separate hooks/state, derived values, handlers/effects, and `return`.
-3. **Structure for scanning:** Prefer clear naming, shallow nesting (early returns), and formatter-friendly line breaks.
+3. **Structure for scanning:** Prefer shallow nesting (early returns) and formatter-friendly line breaks.
 4. **Purposeful comments only:** Briefly explain *why* non-obvious invariants, edge cases, business rules, workarounds, or side effects exist; avoid narrating syntax and keep comments synced with edits.
 
 # Use Diff Format When Presenting Code Changes for Review
